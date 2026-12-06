@@ -2,7 +2,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 import js # pyright: ignore[reportMissingImports]
-from pyodide.ffi import to_js
+from pyodide.ffi import to_js # pyright: ignore[reportMissingImports]
 
 RANGE  = 'input[type="range"]'
 DETENT = 3
@@ -54,7 +54,8 @@ def moved(event: Any) -> None:
     slider = event.target
     if not slider.matches(RANGE): return
     detent = slider.dataset.detent
-    if slider.hasAttribute("data-detent") and detent is not None and abs(float(slider.value) - float(detent)) <= DETENT:
+    if slider.hasAttribute("data-detent") and detent is not None and abs(
+            float(slider.value) - float(detent)) <= DETENT:
         slider.value = detent
     paint(slider)
 def reset(event: Any) -> None:

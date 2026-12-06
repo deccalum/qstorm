@@ -92,6 +92,7 @@
       </div>
 
       <div class="plots">
+        <div id="rail-layer" class="plot rail-plot"></div>
         <div class="plot wave-plot">
           <div id="window-layer"></div>
           <canvas id="wave"></canvas>
@@ -104,6 +105,7 @@
               <button type="button" data-layer="source" title="source">V</button>
               <button type="button" data-layer="reconstruction" title="reconstruction">WH</button>
               <button type="button" data-layer="residual" title="residual layer">V − WH</button>
+              <button type="button" data-layer="synth" title="reconstructed synthesis">synth</button>
             </div>
           </div>
         </div>
@@ -114,8 +116,17 @@
     </section>
 
     <main id="analysis" class="stage">
-      <div class="lower">
-        <section class="panel window">
+      <nav class="stage-nav" aria-label="stage pages">
+        <div class="group">
+          <button type="button" data-page="window">1 · window</button>
+          <button type="button" data-page="atomization" disabled>2 · atomization</button>
+          <button type="button" data-page="reconstruct" disabled>3 · reconstruct</button>
+        </div>
+        <span id="stage-meta" class="dim"></span>
+      </nav>
+
+      <div class="pages">
+        <section id="page-window" class="panel window page">
           <header class="head">
             <h2>window</h2>
             <div class="group">
@@ -139,7 +150,10 @@
             </div>
             <div class="params">
               <div>
-                <h3><label for="factor">factor</label><button id="copy-factor" type="button">copy</button></h3>
+                <h3>
+                  <label for="factor">factor</label>
+                  <button id="copy-factor" type="button">copy</button>
+                </h3>
                 <select id="factor"></select>
                 <div id="factor-fields" class="fields"></div>
               </div>
@@ -153,7 +167,7 @@
           <p id="window-key" class="faint"></p>
         </section>
 
-        <section class="panel atomization">
+        <section id="page-atomization" class="panel atomization page" hidden>
           <header class="head">
             <h2>atomization</h2>
             <span id="atomization-key" class="dim"></span>
@@ -162,7 +176,10 @@
               <button type="button" data-tab="components">components</button>
               <button type="button" data-tab="groups">groups</button>
             </div>
-            <button id="analyze" type="button" class="raised" title="group the stored components" disabled>analyze</button>
+            <button id="analyze" type="button" class="raised" title="group the stored components"
+              disabled>analyze</button>
+            <button id="reconstruct" type="button" class="primary"
+              title="extract bands, filters and adsr contours" disabled>reconstruct</button>
           </header>
 
           <div class="summary">
@@ -197,6 +214,7 @@
                 <span class="fill"></span>
                 <div class="group">
                   <button id="solo" type="button" disabled>solo</button>
+                  <button id="noise-voice" type="button" disabled>noise voice</button>
                 </div>
               </header>
               <div class="figures">
@@ -204,16 +222,120 @@
                   <div class="figure">
                     <canvas id="detail-w"></canvas>
                   </div>
-                  <figcaption><span>W · spectrum</span><span id="detail-w-range"></span></figcaption>
+                  <figcaption><span>W · spectrum</span><span id="detail-w-range"></span>
+                  </figcaption>
                 </figure>
                 <figure>
                   <div class="figure">
                     <canvas id="detail-h"></canvas>
                   </div>
-                  <figcaption><span>H · activation</span><span id="detail-h-range"></span></figcaption>
+                  <figcaption><span>H · activation</span><span id="detail-h-range"></span>
+                  </figcaption>
                 </figure>
               </div>
               <div id="detail-sections" class="sections"></div>
+            </div>
+          </div>
+        </section>
+
+        <section id="page-reconstruct" class="panel reconstruct page" hidden>
+          <header class="head">
+            <h2>reconstruct</h2>
+            <span id="recon-key" class="dim"></span>
+            <span class="fill"></span>
+            <div class="group">
+              <button type="button" data-shape="band" title="third-octave STFT band noise">band</button>
+              <button type="button" data-shape="filter" title="pole-zero IIR filter cascade">filter</button>
+            </div>
+            <button id="play-synth" type="button" class="primary" title="play reconstructed audio"
+              disabled>▶ synth</button>
+            <button id="show-synth-stft" type="button" class="raised" title="show reconstructed spectrogram"
+              disabled>stft</button>
+            <button id="reconstruct-rerun" type="button" class="raised"
+              title="re-run band, filter and adsr extraction" disabled>reconstruct</button>
+          </header>
+
+          <div id="recon-empty" class="recon-empty" hidden>
+            <p class="dim">No bands, filters or ADSR contours extracted yet for this atomization.</p>
+            <button id="recon-empty-run" type="button" class="primary">reconstruct</button>
+          </div>
+
+          <div id="recon-body" class="recon-body" hidden>
+            <div class="recon-section">
+              <div class="recon-bar">
+                <h3>components</h3>
+                <div id="recon-components" class="chips"></div>
+              </div>
+            </div>
+
+            <div class="recon-section">
+              <div class="recon-bar">
+                <h3>bands <span id="recon-bands-meta"></span></h3>
+                <span class="fill"></span>
+                <button id="recon-broadband" type="button" class="raised">broadband</button>
+              </div>
+              <figure class="recon-band-figure">
+                <div class="figure recon-band-map">
+                  <canvas id="recon-band-map"></canvas>
+                </div>
+                <figcaption>
+                  <span>third-octave bands · click a band to inspect</span>
+                  <span id="recon-band-map-range"></span>
+                </figcaption>
+              </figure>
+              <div id="recon-bands" class="recon-bands"></div>
+            </div>
+
+            <div class="recon-section">
+              <header class="detail-head">
+                <span class="dot"></span>
+                <h3 id="recon-detail-title"></h3>
+                <span id="recon-detail-sub" class="dim"></span>
+              </header>
+              <div class="recon-figures">
+                <figure>
+                  <div class="figure recon-figure">
+                    <canvas id="recon-filter"></canvas>
+                  </div>
+                  <figcaption><span>filter · H(f) dB</span><span id="recon-filter-range"></span>
+                  </figcaption>
+                </figure>
+                <figure>
+                  <div class="figure recon-figure">
+                    <canvas id="recon-adsr"></canvas>
+                  </div>
+                  <figcaption>
+                    <span>adsr · cross-quad dB (click to pick stage)</span>
+                    <span id="recon-adsr-range"></span>
+                  </figcaption>
+                </figure>
+              </div>
+              <div id="recon-sections" class="sections"></div>
+            </div>
+
+            <div class="recon-section recon-stages">
+              <div class="recon-bar">
+                <h3>adsr stages <span id="recon-stage-count"></span></h3>
+                <div class="group">
+                  <button id="prev-stage" type="button" class="key" title="previous stage">‹</button>
+                  <span id="recon-stage-index" class="bright"></span>
+                  <button id="next-stage" type="button" class="key" title="next stage">›</button>
+                </div>
+                <span id="recon-stage-span" class="dim"></span>
+              </div>
+              <div class="recon-stage-inspect">
+                <figure>
+                  <div class="figure recon-stage-figure">
+                    <canvas id="recon-stage-plot"></canvas>
+                  </div>
+                  <figcaption>
+                    <span>selected stage · qc0 / qc1 close-up</span>
+                    <span id="recon-stage-plot-range"></span>
+                  </figcaption>
+                </figure>
+                <div id="recon-stage-facts" class="recon-stage-facts"></div>
+              </div>
+              <div id="recon-stage-table" class="recon-stage-table"></div>
             </div>
           </div>
         </section>
@@ -225,7 +347,10 @@
         <div class="browser-side">
           <h2>browser</h2>
           <button id="browser-view" type="button" class="raised view" data-view="expanded">
-            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 6.5l3-3 3 3"></path></svg>
+            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor"
+              stroke-width="1.5">
+              <path d="M2 6.5l3-3 3 3"></path>
+            </svg>
             <span id="browser-view-name">expand</span>
           </button>
         </div>
@@ -243,7 +368,11 @@
 
         <div id="browser-filter" class="browser-filter" hidden>
           <label class="search">
-            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="5" cy="5" r="3.5"></circle><path d="M8 8l3 3"></path></svg>
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor"
+              stroke-width="1.5">
+              <circle cx="5" cy="5" r="3.5"></circle>
+              <path d="M8 8l3 3"></path>
+            </svg>
             <input id="query" type="text" placeholder="id, title…">
           </label>
           <div class="group">
@@ -256,7 +385,12 @@
         <div class="browser-side end">
           <span id="position" class="faint"></span>
           <button type="button" class="key settings" popovertarget="settings" title="settings">
-            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1 3.5h2.2M6.8 3.5H13M1 10.5h6.2M10.8 10.5H13"></path><circle cx="5" cy="3.5" r="1.8"></circle><circle cx="9" cy="10.5" r="1.8"></circle></svg>
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor"
+              stroke-width="1.4">
+              <path d="M1 3.5h2.2M6.8 3.5H13M1 10.5h6.2M10.8 10.5H13"></path>
+              <circle cx="5" cy="3.5" r="1.8"></circle>
+              <circle cx="9" cy="10.5" r="1.8"></circle>
+            </svg>
           </button>
           <div id="settings" class="menu" popover>
             <div class="menu-label">view</div>
@@ -296,7 +430,8 @@
               <span>reset database…</span>
             </button>
             <div id="reset-confirm" class="confirm" hidden>
-              <p>Deletes every extraction with its windows, stft, atomizations, components, residuals and groupings. Sources stay.</p>
+              <p>Deletes every extraction with its windows, stft, atomizations, components,
+                residuals and groupings. Sources stay.</p>
               <div class="confirm-actions">
                 <button id="reset-cancel" type="button" class="raised">cancel</button>
                 <button id="reset-run" type="button" class="danger">reset</button>

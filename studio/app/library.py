@@ -4,14 +4,18 @@ import io
 import struct
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal, overload
 import js # pyright: ignore[reportMissingImports]
+
+if TYPE_CHECKING:
+    from waveform import Scene
 
 Value = int | float | bool | str | bytes | datetime | list[int] | list[float] | None
 
 INTEGER = ("int4", "int8", "oid")
 DATE = ("d", "m")
 MS_PER_SECOND = 1000
+NEIGHBOURS = 6
 
 def integer(value: Value) -> int:
     if isinstance(value, int) and not isinstance(value, bool): return value
@@ -19,6 +23,9 @@ def integer(value: Value) -> int:
 def real(value: Value) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)): raise TypeError(type(value).__name__)
     return float(value)
+def reals(value: Value) -> list[float]:
+    if not isinstance(value, list): raise TypeError(type(value).__name__)
+    return [real(each) for each in value]
 def line(texts: list[str], kind: str) -> Any:
     row = js.document.createElement("button" if kind != "heading" else "div")
     row.className = f"line {kind}"
@@ -60,6 +67,100 @@ def visible_column(sources: Table, hidden: set[str]) -> list[int]:
     return shown
 def extraction_index(roots: Table, row: list[Value]) -> tuple[int, int]:
     return integer(row[roots.name.index("extraction")]), integer(row[roots.name.index("index")])
+def source_order(sources: Table, summary: dict[int, Summary], query: str, sort: tuple[str, int],
+                 windowed: bool, atomized: bool) -> list[int]:
+    order = []
+    for i, row in enumerate(sources.row):
+        source_id = sources.key_cells(row)[0]
+        counted = summary.get(source_id, Summary(0, 0))
+        if windowed and counted.windows == 0: continue
+        if atomized and counted.atomized == 0: continue
+        if query and not any(query in str(value).lower() for value in row if isinstance(value, (int, str))): continue
+        order.append(i)
+    name, direction = sort
+    def source_sort_value(i: int) -> tuple[int, Any]:
+        source_id = sources.key_cells(sources.row[i])[0]
+        if name == "windows": return (0, summary[source_id].windows)
+        if name == "atomized": return (0, summary[source_id].atomized)
+        cell = sources.row[i][sources.name.index(name)]
+        if cell is None: return (1, 0)
+        return (0, cell if isinstance(cell, (int, float)) else str(cell).lower())
+    order.sort(key=source_sort_value, reverse=direction < 0)
+    return order
+def source_column_menu(sources: Table, hidden: set[str]) -> None:
+    holder = js.document.getElementById("column-list")
+    holder.replaceChildren()
+    total = 0
+    for i, column in enumerate(sources.column):
+        if not sources.shown(i, False): continue
+        total += 1
+        button = js.document.createElement("button")
+        button.type = "button"
+        button.className = "menu-item"
+        button.dataset.column = column.name
+        button.classList.toggle("active", column.name not in hidden)
+        name = js.document.createElement("span")
+        name.textContent = column.name
+        switch = js.document.createElement("span")
+        switch.className = "switch"
+        button.append(name, switch)
+        holder.append(button)
+    js.document.getElementById("column-count").textContent = f"{total - len(hidden)} of {total}"
+def duration_text(ms: float, second: bool) -> str:
+    return f"{ms / MS_PER_SECOND:.1f} s" if second else f"{ms:.0f} ms"
+def source_neighbours(sources: Table, summary: dict[int, Summary], order: list[int],
+                      source_index: int | None, source_id: int, scene: Scene | None, second: bool) -> None:
+    position = order.index(source_index) if source_index in order else -1
+    js.document.getElementById("current-source").textContent = str(source_id) if source_index is not None else "pick a recording"
+    left = order[max(0, position - NEIGHBOURS):position] if position >= 0 else []
+    right = order[position + 1:position + 1 + NEIGHBOURS] if position >= 0 else order[:2*NEIGHBOURS]
+    for holder, part in ((js.document.getElementById("left-sources"), left), (js.document.getElementById("right-sources"), right)):
+        holder.replaceChildren()
+        for i in part:
+            each_id = sources.key_cells(sources.row[i])[0]
+            counted = summary[each_id]
+            button = js.document.createElement("button")
+            button.type = "button"
+            mark = js.document.createElement("i")
+            mark.className = "atomized" if counted.atomized else "windowed" if counted.windows else ""
+            button.append(mark, str(each_id))
+            button.dataset.source = str(i)
+            holder.append(button)
+    stats = js.document.getElementById("source-stats")
+    stats.replaceChildren()
+    if source_index is None: return
+    counted = summary[source_id]
+    pair = [("windows", str(counted.windows)), ("atomized", str(counted.atomized))]
+    if scene is not None:
+        ms = scene.view.src_x1 - scene.view.src_x0
+        pair.append(("total", duration_text(ms, second)))
+    if scene is not None and scene.window is not None and scene.roots is not None:
+        ms = scene.roots.ms(scene.roots.row[scene.window])
+        length = max(ms) - min(ms)
+        pair.append((f"window {scene.window + 1}", duration_text(length, second)))
+    for name, value in pair:
+        each = js.document.createElement("span")
+        label = js.document.createElement("span")
+        label.className = "name"
+        label.textContent = " " + name
+        shown = js.document.createElement("span")
+        shown.className = "value"
+        shown.textContent = value
+        each.append(shown, label)
+        stats.append(each)
+def table_name_select(select: Any, table: Table, include_id: bool) -> int:
+    index = max(select.selectedIndex, 0)
+    select.replaceChildren()
+    name = table.name.index("name")
+    column = table.column[name]
+    setting = table.setting[name]
+    for row in table.row:
+        option = js.document.createElement("option")
+        label = present(row[name], column, setting, False, False)
+        option.textContent = f"{table.key_cells(row)[0]} {label}" if include_id else label
+        select.append(option)
+    select.selectedIndex = index
+    return index
 def browse(list_element: Any, sources: Table, summary: dict[int, Summary], order: list[int], active: int | None,
            roots: Table | None, chosen: int | None, second: bool, sort: tuple[str, int], hidden: set[str],
            editing: bool, checked: set[tuple[int, int]]) -> None:
@@ -246,6 +347,8 @@ class Table:
         self.column = column
         self.row = row
         self.setting = setting
+        self.name = []
+        for each in column: self.name.append(each.name)
     @staticmethod
     def parse(buffer: bytes, shown: dict[str, Setting]) -> Table:
         reader = Reader(buffer)
@@ -261,20 +364,24 @@ class Table:
         setting = []
         for each in column: setting.append(shown.get(each.name, PLAIN))
         return Table(column, row, setting)
-    @property
-    def name(self) -> list[str]:
-        names = []
-        for each in self.column: names.append(each.name)
-        return names
     def key_cells(self, row: list[Value]) -> list[int]:
         keys = []
         for i, value in enumerate(row):
             if self.column[i].key: keys.append(integer(value))
         return keys
+    def relative(self, field: int) -> bool:
+        return "o" in self.setting[field].token
+    def source_ms(self, row: list[Value], field: int) -> float:
+        value = real(row[field])
+        if not self.relative(field): return value
+        return value + real(row[self.name.index("offset")])
+    def stored_ms(self, row: list[Value], field: int, ms: float) -> float:
+        if not self.relative(field): return ms
+        return ms - real(row[self.name.index("offset")])
     def ms(self, row: list[Value]) -> list[float]:
         times = []
-        for i, value in enumerate(row):
-            if self.column[i].unit == "ms" and self.shown(i, True): times.append(real(value))
+        for i in range(len(row)):
+            if self.column[i].unit == "ms" and self.shown(i, True): times.append(self.source_ms(row, i))
         return times
     def ms_name(self) -> list[str]:
         names = []
@@ -286,11 +393,6 @@ class Table:
         for i, each in enumerate(self.column):
             if each.type == "float8" and each.unit == "" and self.shown(i, False): names.append(each.name)
         return names
-    def units(self) -> list[str]:
-        found = []
-        for each in self.column:
-            if each.unit not in found: found.append(each.unit)
-        return found
     def shown(self, field: int, toggle: bool) -> bool:
         for code in self.setting[field].code:
             if included(code, toggle): return True

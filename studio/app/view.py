@@ -41,9 +41,6 @@ class View:
         self.clamp()
     def ms_at(self, fraction: float) -> float:
         return self.x0 + fraction*self.span
-    def fraction_of(self, ms: float) -> float:
-        return (ms - self.x0) / self.span
-
 def definitions(list_element: Any, pair: list[tuple[str, str]]) -> None:
     list_element.replaceChildren()
     for name, text in pair:
@@ -60,46 +57,43 @@ def cells(table: Table, index: int, toggle: bool, unit: list[str]) -> list[tuple
     return pair
 def number_text(value: float) -> str:
     return f"{value:.0f}"
+def number_input(column: str, field: int, value: str, active: int | None) -> Any:
+    number = js.document.createElement("input")
+    number.type = "number"
+    number.step = "any"
+    number.value = value
+    number.dataset.field = str(field)
+    number.dataset.column = column
+    number.classList.toggle("active", field == active)
+    return number
 def fields(container: Any, table: Table, row: list[Value], names: list[str], active: int | None) -> None:
     container.replaceChildren()
     for field, column in enumerate(names):
         label = js.document.createElement("label")
-        number = js.document.createElement("input")
         label.textContent = column
         label.htmlFor = f"field-{column}"
-        number.id = f"field-{column}"
-        number.type = "number"
-        number.step = "any"
         index = table.name.index(column)
         value = row[index]
         shown = number_text if table.column[index].unit == "ms" else shortest
-        number.value = "" if value is None else shown(real(value))
-        number.dataset.field = str(field)
-        number.dataset.column = column
-        number.classList.toggle("active", field == active)
+        number = number_input(column, field, "" if value is None else shown(real(value)), active)
+        number.id = f"field-{column}"
         container.append(label, number)
-def span(text: str, kind: str) -> Any:
+def text_span(text: str, kind: str = "") -> Any:
     found = js.document.createElement("span")
     found.textContent = text
-    found.className = kind
+    if kind: found.className = kind
     return found
 def markers(container: Any, roots: Table, row: list[Value], active: int | None) -> None:
-    container.replaceChildren(span("marker", "heading"), span("x ms", "heading number"),
-                              span("y dB", "heading number"), span("+ ms", "heading delta"))
+    container.replaceChildren(text_span("marker", "heading"), text_span("x ms", "heading number"),
+                              text_span("y dB", "heading number"), text_span("+ ms", "heading delta"))
     x0 = min(roots.ms(row))
     for field, column in enumerate(roots.ms_name()):
-        value = real(row[roots.name.index(column)])
-        number = js.document.createElement("input")
-        number.type = "number"
-        number.step = "any"
-        number.value = number_text(value)
-        number.dataset.field = str(field)
-        number.dataset.column = column
-        number.classList.toggle("active", field == active)
+        value = roots.source_ms(row, roots.name.index(column))
+        number = number_input(column, field, number_text(value), active)
         level = column.removesuffix("_x") + "_y"
         decibel = f"{real(row[roots.name.index(level)]):.1f}" if column.endswith("_x") and level in roots.name else "–"
-        container.append(span(column.removesuffix("_x"), "name"), number, span(decibel, "number"),
-                         span(f"+{value - x0:.0f}", "delta"))
-    if "floor" in roots.name:
-        container.append(span("floor", "name"), span("–", "number"),
-                         span(f"{real(row[roots.name.index('floor')]):.1f}", "number"), span("", "delta"))
+        container.append(text_span(column.removesuffix("_x"), "name"), number, text_span(decibel, "number"),
+                         text_span(f"+{value - x0:.0f}", "delta"))
+    if "domain_floor" in roots.name:
+        container.append(text_span("floor", "name"), text_span("–", "number"),
+                         text_span(f"{real(row[roots.name.index('domain_floor')]):.1f}", "number"), text_span("", "delta"))

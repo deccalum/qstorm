@@ -1,19 +1,31 @@
 from __future__ import annotations
 import json
 import os
-import subprocess
+import socket
+import sys
 import threading
 import webbrowser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import psycopg2
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
 STUDIO = Path(__file__).resolve().parent
-BINARY = REPO_ROOT/"build"/"qstorm"
+ENGINE = ""
 
-def command(*argument) -> bytes:
-    return subprocess.run([str(BINARY), *map(str, argument)], cwd=REPO_ROOT, stdout=subprocess.PIPE,check=True).stdout
+def engine(*word: object) -> bytes:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.connect(ENGINE)
+        connection.sendall(b"\0".join(str(each).encode() for each in word))
+        connection.shutdown(socket.SHUT_WR)
+        received = bytearray()
+        chunk = connection.recv(1 << 16)
+        while chunk:
+            received += chunk
+            chunk = connection.recv(1 << 16)
+        return bytes(received)
+def watch_engine() -> None:
+    sys.stdin.buffer.read()
+    os._exit(0)
 def setting(table: str) -> list[dict]:
     with psycopg2.connect(os.environ["DATABASE_URL"]) as connection, connection.cursor() as cursor:
         cursor.execute('SELECT "column", code, token FROM column_setting WHERE "table" = %s', (table,))
@@ -24,50 +36,29 @@ def setting(table: str) -> list[dict]:
 
 class Player:
     def __init__(self) -> None:
-        self.process: subprocess.Popen[bytes] | None = None
         self.master = 499
         self.channel: list[int] = []
         self.mono = False
-        self.level: list[float] = []
     def play(self, *argument: object) -> None:
-        self.stop()
-        self.process = subprocess.Popen([str(BINARY), *map(str, argument)], cwd=REPO_ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        reader = threading.Thread(target=self.listen, args=(self.process,), daemon=True)
-        reader.start()
+        engine(*argument)
         self.send_mixer()
-    def listen(self, process: subprocess.Popen[bytes]) -> None:
-        stdout = process.stdout
-        if stdout is None: return
-        for line in stdout:
-            word = line.decode().split()
-            if word[0] != "level" or process is not self.process: continue
-            self.level = [float(each) for each in word[1:]]
-    def order(self, word: str) -> None:
-        process = self.process
-        if process is None or process.poll() is not None: return
-        stdin = process.stdin
-        if stdin is None: return
-        stdin.write(f"{word}\n".encode())
-        stdin.flush()
     def send_mixer(self) -> None:
-        self.order(f"master {self.master}")
-        for c, step in enumerate(self.channel): self.order(f"volume {c} {step}")
-        self.order(f"mono {int(self.mono)}")
+        engine("master", self.master)
+        for c, step in enumerate(self.channel): engine("volume", c, step)
+        engine("mono", int(self.mono))
     def mixer(self, master: int, channel: list[int], mono: bool) -> None:
         self.master = master
         self.channel = channel
         self.mono = mono
         self.send_mixer()
+    def level(self) -> dict:
+        word = engine("level").decode().split()
+        if not word: return {}
+        return {"x": float(word[1]), "level": [float(each) for each in word[2:]]}
     def pause(self) -> None:
-        self.order("pause")
+        engine("pause")
     def stop(self) -> None:
-        self.order("stop")
-        process = self.process
-        if process is not None and process.stdin is not None:
-            process.stdin.close()
-            process.wait()
-        self.process = None
-        self.level = []
+        engine("stop")
 PLAYER = Player()
 
 class Handler(SimpleHTTPRequestHandler):
@@ -82,29 +73,21 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
-    def send_failure(self, failed: subprocess.CalledProcessError) -> None:
-        body = str(failed).encode()
-        self.send_response(500)
-        self.send_header("Content-Type", "text/plain")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         route, _, verb = self.path.removeprefix("/").partition("/")
         if route == "cli":
-            try: self.send_bytes(command(verb, *body))
-            except subprocess.CalledProcessError as failed: self.send_failure(failed)
+            self.send_bytes(engine(verb, *body))
         if route == "setting":
             self.send_bytes(json.dumps(setting(body["table"])).encode())
         if route == "play":
-            PLAYER.play("play_audio", body["audio"], body["offset"])
+            PLAYER.play(verb, *body)
             self.send_bytes(b"")
         if route == "mixer":
             PLAYER.mixer(body["master"], body["channel"], body["mono"])
             self.send_bytes(b"")
         if route == "level":
-            self.send_bytes(json.dumps(PLAYER.level).encode())
+            self.send_bytes(json.dumps(PLAYER.level()).encode())
         if route == "pause":
             PLAYER.pause()
             self.send_bytes(b"")
@@ -112,11 +95,13 @@ class Handler(SimpleHTTPRequestHandler):
             PLAYER.stop()
             self.send_bytes(b"")
 
-def run() -> None:
+def run(name: str) -> None:
+    global ENGINE
+    ENGINE = "\0" + name
+    threading.Thread(target=watch_engine, daemon=True).start()
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     host, port = server.server_address[:2]
     url = f"http://{host}:{port}/"
     print(url, flush=True)
     webbrowser.open(url)
-    try: server.serve_forever()
-    finally: PLAYER.stop()
+    server.serve_forever()
