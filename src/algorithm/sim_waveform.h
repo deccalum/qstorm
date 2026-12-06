@@ -5,7 +5,6 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
-#include <functional>
 #include <ranges>
 #include <span>
 #include <vector>
@@ -37,9 +36,7 @@ struct Arc {
   double        phase;
 };
 
-struct Locus {
-  vec<Arc> path;
-};
+struct Locus { vec<Arc> path; };
 
 struct Sigmoid {
   double k;
@@ -105,17 +102,17 @@ inline double sigmoid(const Sigmoid& s, double x) {
   return 1.0 / (1.0 + std::exp(-s.k * (x - s.x0)));
 }
 
-template <typename X, typename Y, typename Z>
-vec<std::complex<double>> coefficient(const Spectrum<X, Y, Z>& env) {
-  const Qtz<X>&            qx = env.qx;
-  const std::span<const Y> r(env.ch.front(), qx.n);
-  const double             mean = average(r, std::identity{});
-  const double             n    = qx.n;
+template <typename Y = double>
+vcomplex<> coefficient(const Spectrum<Y>& spc) {
+  const std::span<const Y> r    = spc.span();
+  const double             mean = average(r);
+  const size_t             nx   = spc.size();
+  const double             n    = static_cast<double>(nx);
 
-  vec<std::complex<double>> c(qx.n / 2 + 1);
+  vcomplex<> c(nx / 2 + 1);
   for (size_t i = 0; i < c.size(); i++) {
     std::complex<double> tot = 0.0;
-    for (size_t j = 0; j < qx.n; j++) {
+    for (size_t j = 0; j < nx; j++) {
       const double phase = j / n;
       const double angle = k::tau * i * phase;
       tot += (r[j] - mean) * std::polar(1.0, angle);
@@ -139,26 +136,23 @@ projection(std::span<const std::complex<double>> c, const FourierSeries& fourier
   return {dot / nrg, dot * dot / nrg};
 }
 
-template <typename X>
-vec<> arc_time(const Arc& a, const Qtz<X>& qx) {
-  vec   value(qx.n);
-  ms<X> x{qx.pos, &qx};
-  for (size_t i = 0; i < qx.n; i++, ++x) {
-    const double x0 = qx.pos;
-    const double dx = x - x0;
-    value[i]        = wave(a, dx / a.ms);
+inline vec<> arc_time(const Arc& a, const Qtz& qx) {
+  vec    value(qx.n);
+  size_t i = 0;
+  for (double x : qx) {
+    const double dx = x - qx.pos;
+    value[i++]      = wave(a, dx / a.ms);
   }
   return value;
 }
 
-template <typename X, typename Y, typename Z>
-Arc arc_spectrum(const Spectrum<X, Y, Z>& env, std::span<const FourierSeries> fourier) {
-  const Qtz<X>& qx  = env.qx;
-  const int     nx  = qx.n;
-  const double  n   = nx;
-  const double  dx  = n / qx.rho;
-  const double  pos = average(std::span<const Y>(env.ch.front(), qx.n), std::identity{});
-  const vec<std::complex<double>> c = coefficient(env);
+template <typename Y = double>
+Arc arc_spectrum(const Spectrum<Y>& spc, std::span<const FourierSeries> fourier) {
+  const int      nx  = static_cast<int>(spc.size());
+  const double   n   = static_cast<double>(nx);
+  const double   dx  = spc.x_axis().span();
+  const double   pos = average(spc.span());
+  const vcomplex c   = coefficient(spc);
 
   Arc    arc{fourier.front(), dx, 1, 1, 0.0, pos, 0.0};
   double y1 = -1.0;
@@ -178,13 +172,13 @@ Arc arc_spectrum(const Spectrum<X, Y, Z>& env, std::span<const FourierSeries> fo
   return arc;
 }
 
-template <typename X, typename Y, typename Z>
-Locus locus(const Spectrum<X, Y, Z>& env, std::span<const FourierSeries> fourier, double smooth_ms,
+template <typename Y = double>
+Locus locus(const Spectrum<Y>& spc, std::span<const FourierSeries> fourier, double smooth_ms,
             double tolerance) {
-  const vec<X> x_vertex = macro_point(env, smooth_ms, tolerance);
-  Locus        l;
+  const vec x_vertex = macro_point(spc, smooth_ms, tolerance);
+  Locus     l;
   for (auto [prev, next] : x_vertex | std::views::adjacent<2>)
-    l.path.push_back(arc_spectrum(env.window(prev, next), fourier));
+    l.path.push_back(arc_spectrum(spc[ms{prev}, ms{next}], fourier));
   return l;
 }
 

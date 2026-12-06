@@ -6,8 +6,6 @@
 #include <cstdlib>
 #include <functional>
 #include <iterator>
-#include <numeric>
-#include <optional>
 #include <ranges>
 #include <span>
 #include <utility>
@@ -16,8 +14,8 @@
 #include "algorithm/math_constant.h"
 
 namespace qstorm::algorithm {
-template <std::ranges::input_range R, typename P>
-constexpr double sum(R&& r, P p) {
+template <std::ranges::input_range R, typename P = std::identity>
+constexpr double sum(R&& r, P p = {}) {
   double tot = 0.0;
   for (auto&& e : r) {
     const double x = std::invoke(p, e);
@@ -32,16 +30,10 @@ constexpr size_t argmax(R&& r) {
   return distance;
 }
 
-template <typename T, typename F, typename... R>
-vec<T> rank(vec<T> input, F fn, const R&... ref) {
-  vec<std::pair<double, size_t>> order;
-  order.reserve(input.size());
-  for (size_t i = 0; i < input.size(); ++i) order.emplace_back(fn(input[i], ref...), i);
-  std::ranges::sort(order, std::ranges::greater{});
-  vec<T> ranked;
-  ranked.reserve(input.size());
-  for (const auto& [fidelity, i] : order) ranked.push_back(std::move(input[i]));
-  return ranked;
+template <std::ranges::forward_range R>
+constexpr size_t argmin(R&& r) {
+  auto distance = std::ranges::distance(std::ranges::begin(r), std::ranges::min_element(r));
+  return distance;
 }
 
 template <std::ranges::forward_range R, typename P>
@@ -55,8 +47,27 @@ vec<> difference(R&& r, P p) {
   return delta;
 }
 
-template <std::ranges::input_range R, typename P>
-vec<> run_sum(R&& r, P p) {
+template <std::ranges::random_access_range R>
+double difference(R&& pt) {
+  const size_t n     = std::ranges::size(pt);
+  double       total = 0.0;
+  for (size_t i = 0; i + 3 < n; ++i) {
+    const auto [x0, y0] = pt[i];
+    const auto [x1, y1] = pt[i + 1];
+    const auto [x2, y2] = pt[i + 2];
+    const auto [x3, y3] = pt[i + 3];
+    (void)x0;
+    (void)x1;
+    (void)x2;
+    (void)x3;
+    const double d = y3 - 3.0 * y2 + 3.0 * y1 - y0;
+    total += d * d;
+  }
+  return total / (20 * (n - 3));
+}
+
+template <std::ranges::input_range R, typename P = std::identity>
+vec<> run_sum(R&& r, P p = {}) {
   vec cumulative{0.0};
   for (auto&& e : r) {
     const double x = std::invoke(p, e);
@@ -65,25 +76,8 @@ vec<> run_sum(R&& r, P p) {
   return cumulative;
 }
 
-template <std::ranges::input_range R>
-constexpr double average(R&& r) {
-  double tot = 0.0;
-  size_t n   = 0;
-  for (const auto& value : r) {
-    tot += value;
-    ++n;
-  }
-  return tot / n;
-}
-
-template <std::ranges::input_range R, typename P>
-  requires std::ranges::range<std::ranges::range_value_t<R>>
-constexpr double average_nested(R&& r, P p) {
-  return average(r | std::views::join, p);
-}
-
-template <std::ranges::input_range R, typename P>
-constexpr double average(R&& r, P p) {
+template <std::ranges::input_range R, typename P = std::identity>
+constexpr double average(R&& r, P p = {}) {
   double tot = 0.0;
   size_t n   = 0;
   for (auto&& e : r) {
@@ -92,6 +86,23 @@ constexpr double average(R&& r, P p) {
     ++n;
   }
   return tot / n;
+}
+
+template <std::ranges::input_range R, std::ranges::input_range W>
+double weighted_average(R&& value, W&& weight) {
+  double moment = 0.0;
+  double total  = 0.0;
+  for (auto&& [vi, wi] : std::views::zip(value, weight)) {
+    moment += vi * wi;
+    total += wi;
+  }
+  return moment / total;
+}
+
+template <std::ranges::input_range R, typename P>
+  requires std::ranges::range<std::ranges::range_value_t<R>>
+constexpr double average_nested(R&& r, P p) {
+  return average(r | std::views::join, p);
 }
 
 template <typename T, typename A, typename B>
@@ -119,10 +130,10 @@ double percentile(R&& r, double fraction) {
 
 template <std::ranges::input_range R>
 double median(R&& r) {
-  const std::vector v     = sort(r);
-  const size_t      mid   = v.size() / 2;
-  const double      m0    = v.at((v.size() - 1) / 2);
-  const double      m1    = v.at(mid);
+  const std::vector v   = sort(r);
+  const size_t      mid = v.size() / 2;
+  const double      m0  = v.at((v.size() - 1) / 2);
+  const double      m1  = v.at(mid);
   return (m0 + m1) / 2.0;
 }
 
@@ -147,10 +158,10 @@ double variance(R&& r, P p, size_t d) {
 
 template <std::ranges::forward_range X, std::ranges::forward_range Y>
 double covariance(X&& x, Y&& y) {
-  const double xbar  = average(x, std::identity{});
-  const double ybar  = average(y, std::identity{});
-  double       tot   = 0.0;
-  size_t       n     = 0;
+  const double xbar = average(x);
+  const double ybar = average(y);
+  double       tot  = 0.0;
+  size_t       n    = 0;
   for (auto&& [xi, yi] : std::views::zip(x, y)) {
     const double dx = xi - xbar;
     const double dy = yi - ybar;
@@ -182,10 +193,9 @@ double correlation(X&& x, Y&& y) {
   const double sd_y = std::sqrt(variance(y, std::identity{}, 0));
   return cov / (sd_x * sd_y);
 }
-
 template <std::ranges::forward_range X, std::ranges::forward_range Y>
 double cosine(X&& x, Y&& y) {
-  double dot      = 0.0;
+  double dot   = 0.0;
   double nrg_x = 0.0;
   double nrg_y = 0.0;
   for (auto&& [a, b] : std::views::zip(x, y)) {
@@ -198,8 +208,8 @@ double cosine(X&& x, Y&& y) {
   return dot / std::sqrt(nrg_x * nrg_y);
 }
 
-template <std::ranges::input_range R, typename P>
-double average_below(R&& r, P p, double threshold) {
+template <std::ranges::input_range R, typename P = std::identity>
+double average_below(R&& r, double threshold, P p = {}) {
   double tot = 0.0;
   size_t n   = 0;
   for (auto&& e : r) {
@@ -220,7 +230,7 @@ double sigma(F fn, int i0, int i1) {
 inline double gamma_series(double a, double x) {
   double term = 1.0 / a;
   double tot  = term;
-  for (double ap = a + 1.0; std::abs(term) > std::abs(tot) * k::Epsilon; ap += 1.0) {
+  for (double ap = a + 1.0; std::abs(term) > std::abs(tot) * k::eps; ap += 1.0) {
     term *= x / ap;
     tot += term;
   }
@@ -242,7 +252,7 @@ inline double gamma_fraction(double a, double x) {
     d                = 1.0 / d;
     const double del = d * c;
     h *= del;
-    if (std::abs(del - 1.0) <= k::Epsilon) return h;
+    if (std::abs(del - 1.0) <= k::eps) return h;
   }
 }
 
@@ -273,7 +283,7 @@ inline double beta_fraction(double a, double b, double x) {
     if (std::abs(c) < k::Tiny) c = k::Tiny;
     const double del = d * c;
     h *= del;
-    if (std::abs(del - 1.0) <= k::Epsilon) return h;
+    if (std::abs(del - 1.0) <= k::eps) return h;
   }
 }
 
@@ -286,19 +296,8 @@ inline double beta_p(double a, double b, double x) {
               : prefactor * beta_fraction(a, b, x) / a;
 }
 
-template <std::invocable<double> F>
-double bisect(F fn, double x0, double x1, double target, int iterations) {
-  const bool x0_above = fn(x0) > target;
-  for (int i = 0; i < iterations; ++i) {
-    const double mid = std::midpoint(x0, x1);
-
-    ((fn(mid) > target) == x0_above ? x0 : x1) = mid;
-  }
-  return std::midpoint(x0, x1);
-}
-
-template <std::ranges::forward_range R, typename P>
-double kurtosis(R&& r, P p) {
+template <std::ranges::forward_range R, typename P = std::identity>
+double kurtosis(R&& r, P p = {}) {
   const double mean = average(r, p);
   double       mu2  = 0.0;
   double       mu4  = 0.0;
@@ -317,7 +316,7 @@ double kurtosis(R&& r, P p) {
 
 template <typename T>
 size_t centroid_index(std::span<const T> t) {
-  const double mean = average(t, std::identity{});
+  const double mean = average(t);
   double       tot  = 0.0;
   size_t       n    = 0;
   for (size_t i = 0; i < t.size(); ++i) {
@@ -328,93 +327,67 @@ size_t centroid_index(std::span<const T> t) {
   return tot / n;
 }
 
-template <typename M>
-std::optional<double>
-otsus_method(std::span<const double> value, std::span<const double> weight, M m) {
-  vec<std::pair<double, double>> v;
-  for (size_t i = 0; i < value.size(); ++i) {
-    const double x = m.fwd(value[i]);
-    if (!std::isfinite(x)) continue;
-    v.emplace_back(x, weight[i]);
-  }
-  std::ranges::sort(v);
-  const size_t          n = v.size();
-  std::optional<double> result;
-  if (n >= 4) {
-    vec omega{0.0};
-    vec mu{0.0};
-    for (const auto& [x, w] : v) {
-      omega.push_back(omega.back() + w);
-      mu.push_back(mu.back() + w * x);
-    }
-    const double omega_t = omega.back();
-    const double mu_t    = mu.back();
-
-    size_t arg = 1;
-    double y1  = -1.0;
-    for (size_t i = 1; i < n; ++i) {
-      const double w0     = omega[i] / omega_t;
-      const double m0     = mu[i] / omega[i];
-      const double m1     = (mu_t - mu[i]) / (omega_t - omega[i]);
-      const double delta  = m0 - m1;
-      const double weight = w0 * (1.0 - w0);
-      const double var_b  = weight * delta * delta;
-      if (var_b > y1) {
-        y1  = var_b;
-        arg = i;
-      }
-    }
-    result = m.inv(std::midpoint(v.at(arg - 1).first, v.at(arg).first));
-  }
-  return result;
-}
-
 constexpr double iou(double a0, double a1, double b0, double b1) {
   const double inter = std::min(a1, b1) - std::max(a0, b0);
   const double uni   = std::max(a1, b1) - std::min(a0, b0);
   return (inter <= 0.0 || uni <= 0.0) ? 0.0 : inter / uni;
 }
 
-template <std::ranges::random_access_range X, std::ranges::random_access_range Y>
-double chord_distance(X&& x, Y&& y, size_t i0, size_t i1, size_t i) {
-  const double dx  = x[i1] - x[i0];
-  const double dy  = y[i1] - y[i0];
-  const double len = std::hypot(dx, dy);
-  return std::abs(dx * (y[i] - y[i0]) - dy * (x[i] - x[i0])) / len;
+inline double itakura_saito(double observed, double expected) {
+  const double ratio = observed / expected;
+  return ratio - std::log(ratio) - 1.0;
 }
 
-template <std::ranges::random_access_range X, std::ranges::random_access_range Y>
-size_t chord_peak(X&& x, Y&& y, size_t i0, size_t i1) {
-  size_t arg = i0 + 1;
-  double y1  = 0.0;
-  for (size_t i = i0 + 1; i < i1; i++) {
-    const double distance = chord_distance(x, y, i0, i1, i);
-    if (distance > y1) {
-      y1  = distance;
-      arg = i;
-    }
+// TODO: turn generic and/or overload
+inline vec<> normalize(std::span<const double> residual, size_t block) {
+  vec<> normalized;
+  for (size_t i0 = 0; i0 + block <= residual.size(); i0 += block) {
+    double power = 0.0;
+    for (size_t i = i0; i < i0 + block; ++i) power += residual[i] * residual[i];
+    const double rms = std::sqrt(power / block);
+    for (size_t i = i0; i < i0 + block; ++i) normalized.push_back(residual[i] / rms);
   }
-  return arg;
+  return normalized;
 }
 
-template <std::ranges::random_access_range X, std::ranges::random_access_range Y>
-void rdp_split(X&& x, Y&& y, double tol, vec<size_t>& vertex, size_t i0, size_t i1) {
-  if (i1 > i0 + 1) {
-    const size_t peak     = chord_peak(x, y, i0, i1);
-    const double distance = chord_distance(x, y, i0, i1, peak);
-    if (distance > tol) {
-      vertex.push_back(peak);
-      rdp_split(x, y, tol, vertex, i0, peak);
-      rdp_split(x, y, tol, vertex, peak, i1);
-    }
+template <std::ranges::input_range R, std::ranges::input_range S>
+constexpr double squared_error(R&& observed, S&& expected) {
+  double total = 0;
+  for (auto&& [y, yhat] : std::views::zip(observed, expected)) {
+    const double residual = y - yhat;
+    total += residual * residual;
   }
+  return total;
 }
 
-template <std::ranges::random_access_range X, std::ranges::random_access_range Y>
-vec<size_t> rdp(X&& x, Y&& y, double tol) {
-  vec<size_t> vertex{0, std::ranges::size(x) - 1};
-  rdp_split(x, y, tol, vertex, size_t{0}, vertex.back());
-  std::ranges::sort(vertex);
-  return vertex;
+template <std::ranges::input_range R, std::invocable<double> F>
+constexpr double squared_error(R&& pt, F&& fn, double x0 = 0.0) {
+  double total = 0.0;
+  for (auto&& [px, py] : pt) {
+    const double residual = py - std::invoke(fn, px - x0);
+    total += residual * residual;
+  }
+  return total;
+}
+
+inline double bic_cost(double sse, double variance, double dof, size_t n) {
+  return sse / variance + dof * std::log(n);
+}
+
+template <typename T>
+vec<> series_autocorr(std::span<const T> v, size_t lags) {
+  double energy = 0.0;
+  for (double each : v) energy += each * each;
+  vec<> autocorr;
+  for (size_t lag = 1; lag <= lags; ++lag) {
+    double tot = 0.0;
+    for (size_t i = 0; i + lag < v.size(); ++i) tot += v[i] * v[i + lag];
+    autocorr.push_back(tot / energy);
+  }
+  return autocorr;
+}
+
+inline double effective_penalty(double total, double effective) {
+  return total / effective * std::log(effective);
 }
 }
