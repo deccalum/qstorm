@@ -4,9 +4,9 @@
 #include <unistd.h>
 
 #include <array>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <expected>
 #include <filesystem>
 #include <initializer_list>
@@ -14,30 +14,32 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 
-#include "algorithm/math_constant.h"
+#include "algorithm/axis_quantizer.h"
 
 namespace qstorm {
-
 namespace env {
+
 namespace var {
 inline constexpr const char* python    = "PYTHON";
 inline constexpr const char* cache_dir = "CACHE_DIR";
 inline constexpr const char* ffmpeg    = "FFMPEG";
 inline constexpr const char* ffprobe   = "FFPROBE";
-inline constexpr const char* ffplay    = "FFPLAY";
 inline constexpr const char* studio    = "STUDIO";
 inline constexpr const char* db_url    = "DATABASE_URL";
+inline constexpr const char* runtime   = "XDG_RUNTIME_DIR";
 }
 
 void        load(const std::filesystem::path& dotenv = ".env");
 std::string require(const char* key);
 
-inline constexpr float  play_block /*                                           */       = 100;
-inline constexpr size_t gain_step /* steps inside 0-100 vol                     */       = 500;
-inline constexpr int    ingest_bit /* hardcoded til qtz is tested to handle bit depth */ = 24;
+inline constexpr float  play_block = 100;
+inline constexpr size_t gain_step  = 500;
+inline constexpr int    ingest_bit = 24;
 
 inline constexpr std::string_view pipe_end  = "-";
+inline constexpr std::string_view null      = "null";
 inline constexpr std::string_view module    = "-m";
 inline constexpr std::string_view freesound = "https://freesound.org/s/";
 inline constexpr std::string_view described = "__";
@@ -82,25 +84,81 @@ inline constexpr std::string_view input          = "-i";
 inline constexpr std::string_view force_fmt      = "-f";
 }
 
-namespace ffplay {
-inline constexpr std::string_view nodisp    = "-nodisp";
-inline constexpr std::string_view autoexit  = "-autoexit";
-inline constexpr std::string_view nostats   = "-nostats";
-inline constexpr std::string_view rate      = "-sample_rate";
-inline constexpr std::string_view ch_layout = "-ch_layout";
-inline constexpr std::string_view ch_count  = "c";
+namespace pulse {
+inline constexpr std::string_view    socket                 = "/pulse/native";
+inline constexpr std::string_view    default_sink           = "@DEFAULT_SINK@";
+inline constexpr std::string_view    client_key             = "application.name";
+inline constexpr std::string_view    client_name            = "qstorm";
+inline constexpr std::string_view    media_key              = "media.name";
+inline constexpr uint32_t            error                  = 0;
+inline constexpr uint32_t            reply                  = 2;
+inline constexpr uint32_t            create_playback_stream = 3;
+inline constexpr uint32_t            delete_playback_stream = 4;
+inline constexpr uint32_t            auth                   = 8;
+inline constexpr uint32_t            set_client_name        = 9;
+inline constexpr uint32_t            get_sink_info          = 21;
+inline constexpr uint32_t            get_playback_latency   = 14;
+inline constexpr uint32_t            cork_playback_stream   = 41;
+inline constexpr uint32_t            flush_playback_stream  = 42;
+inline constexpr uint32_t            request                = 61;
+inline constexpr uint32_t            version                = 32;
+inline constexpr uint32_t            volume_norm            = 0x10000;
+inline constexpr uint8_t             pcm_format             = 7;
+inline constexpr uint32_t            control                = 0xFFFFFFFF;
+inline constexpr size_t              cookie                 = 256;
+inline constexpr size_t              header                 = 20;
+inline constexpr size_t              channel_field          = 4;
+inline constexpr size_t              error_at               = 11;
+inline constexpr size_t              channel_at             = 11;
+inline constexpr size_t              request_at             = 16;
+inline constexpr size_t              missing_at             = 21;
+inline constexpr size_t              name_at                = 15;
+inline constexpr size_t              sink_usec_at           = 11;
+inline constexpr size_t              write_index_at         = 48;
+inline constexpr size_t              read_index_at          = 57;
+inline constexpr std::array<int, 13> format_bits            = {
+  8, 13, 14, 16, 16, 24, 24, 32, 32, 24, 24, 24, 24,
+};
+
+inline constexpr std::array<std::string_view, 27> error_text = {
+  "OK",
+  "Access denied",
+  "Unknown command",
+  "Invalid argument",
+  "Entity exists",
+  "No such entity",
+  "Connection refused",
+  "Protocol error",
+  "Timeout",
+  "No authentication key",
+  "Internal error",
+  "Connection terminated",
+  "Entity killed",
+  "Invalid server",
+  "Module initialization failed",
+  "Bad state",
+  "No data",
+  "Incompatible protocol version",
+  "Too large",
+  "Not supported",
+  "Unknown error code",
+  "No such extension",
+  "Obsolete functionality",
+  "Missing implementation",
+  "Client forked",
+  "Input/Output error",
+  "Device or resource busy",
+};
 }
 
 namespace ext {
-inline constexpr std::string_view bin      = ".bin";
-inline constexpr std::string_view flac     = ".flac";
-inline constexpr std::string_view waveform = ".waveform";
-inline constexpr std::string_view wav      = ".wav";
-inline constexpr std::string_view mp3      = ".mp3";
-inline constexpr std::string_view m4a      = ".m4a";
-inline constexpr std::string_view aif      = ".aif";
-inline constexpr std::string_view aiff     = ".aiff";
-inline constexpr std::string_view ogg      = ".ogg";
+inline constexpr std::string_view flac = ".flac";
+inline constexpr std::string_view wav  = ".wav";
+inline constexpr std::string_view mp3  = ".mp3";
+inline constexpr std::string_view m4a  = ".m4a";
+inline constexpr std::string_view aif  = ".aif";
+inline constexpr std::string_view aiff = ".aiff";
+inline constexpr std::string_view ogg  = ".ogg";
 }
 
 namespace bit_depth {  // clang-format off
@@ -128,16 +186,6 @@ struct ProcessArg {
   }
 };
 
-namespace ffplay {
-template <typename T>
-vec<std::string> words(const ProcessArg& profile, double hz, size_t nc) {
-  const std::string sample = std::to_string(std::lround(hz * 1000.0));
-  const std::string layout = std::to_string(nc) + std::string(ch_count);
-  return profile.words({ffmpeg::force_fmt, bit_depth::raw_of<T>(), rate, sample, ch_layout, layout,
-                        ffmpeg::input, pipe_end});
-}
-}
-
 namespace ffmpeg {
 template <typename T>
 vec<std::string> words(const ProcessArg& profile, std::string_view file) {
@@ -145,11 +193,6 @@ vec<std::string> words(const ProcessArg& profile, std::string_view file) {
 }
 }
 
-inline const ProcessArg playback_raw{
-  .bin_var = var::ffplay,
-  .opt = {ffmpeg::hide_banner, ffmpeg::log_level, ffmpeg::error, ffplay::nostats, ffplay::nodisp,
-          ffplay::autoexit}
-};
 inline const ProcessArg probe_stream{
   .bin_var = var::ffprobe,
   .opt     = {ffmpeg::log_level, ffmpeg::error, ffmpeg::select_streams, ffmpeg::first_audio,
@@ -186,27 +229,55 @@ struct Original {
 
 struct Probe {
   double   hz;
-  int      channels;
-  Original original;
+  int      ch;
+  Original org;
 };
+
+struct SinkSpec {
+  double       hz;
+  size_t       ch;
+  int          bit_depth;
+  vec<uint8_t> pos;
+};
+
+namespace linux {
+const std::error_category&               pulse_category();
+std::expected<int, std::error_code>      pulse_connect();
+std::expected<SinkSpec, std::error_code> pipewire_pulse();
+
+std::expected<uint32_t, std::error_code>
+pulse_create_playback(int fd, const SinkSpec& spec, size_t& credit);
+void pulse_write(int fd, uint32_t ch, std::span<const std::byte> byte, size_t& credit);
+std::expected<void, std::error_code> pulse_cork(int fd, uint32_t ch, bool cork, size_t& credit);
+std::expected<void, std::error_code> pulse_flush(int fd, uint32_t ch, size_t& credit);
+std::expected<double, std::error_code>
+pulse_output_delay(int fd, uint32_t ch, const SinkSpec& spec, size_t& credit);
+std::expected<void, std::error_code> pulse_delete(int fd, uint32_t ch, size_t& credit);
+}
+
+inline thread_local std::FILE* output = stdout;
 
 vec<char*> argv(vec<std::string>& word);
 pid_t      spawn(vec<std::string>& word, int child_end, int child_fd, int parent_end);
 std::expected<vec<std::byte>, int> capture(vec<std::string>& word);
 
-std::expected<Probe, int>  probe(const std::filesystem::path& file);
-std::expected<pcmvec, int> transcode(const std::filesystem::path& file);
-bool                       audio(const std::filesystem::path& file);
+std::expected<Probe, int> probe(const std::filesystem::path& file);
+std::expected<Pcm, int>   transcode(const std::filesystem::path& file, const Probe& probed);
+bool                      audio(const std::filesystem::path& file);
 
-std::expected<int, int>
-python(std::string_view script, std::initializer_list<std::string_view> args);
+int              listen_engine(std::string_view name);
+vec<std::string> receive_words(int fd);
+size_t           available_memory();
 
-inline std::expected<int, int> studio() {
-  return python(env::module, {env::require(env::var::studio)});
+inline pid_t studio(std::string_view engine, int lifeline_read, int lifeline_write) {
+  vec<std::string> word{env::require(env::var::python), std::string(env::module),
+                        env::require(env::var::studio), std::string(engine)};
+  return spawn(word, lifeline_read, STDIN_FILENO, lifeline_write);
 }
 
-inline std::string path(int64_t source_id, std::string_view ext) {
-  return env::require(env::var::cache_dir) + "/" + std::to_string(source_id) + std::string(ext);
+inline std::string path(int64_t id, std::string_view ext) {
+  return env::require(env::var::cache_dir) + "/" + std::to_string(id) + std::string(ext);
 }
-}  // namespace io
+}
+
 }

@@ -1,93 +1,189 @@
 #pragma once
 #include <poll.h>
-#include <signal.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <concepts>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdint>
+#include <deque>
 #include <format>
+#include <limits>
+#include <mutex>
+#include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include "algorithm/axis_quantizer.h"
 #include "io/bridge.h"
+#include "synth/source.h"
 
 namespace qstorm::io::player {
-
-inline bool   opened      = false;
-inline size_t last_nc     = 0;
-inline double last_sample = 0.0;
-
 struct Sink {
-  const env::ProcessArg& profile;
-  mutable pid_t          pid = 0;
-  mutable int            fd  = -1;
+  SinkSpec         spec;
+  mutable int      fd     = -1;
+  mutable uint32_t ch     = env::pulse::control;
+  mutable size_t   credit = 0;
 
-  void open(double hz, size_t nc) const {
-    int pipe_fd[2];
-    ::pipe(pipe_fd);
-    vec<std::string> word = env::ffplay::words<env::pcm::shifted>(profile, hz, nc);
-    pid                   = spawn(word, pipe_fd[0], STDIN_FILENO, pipe_fd[1]);
-    fd                    = pipe_fd[1];
+  void open() const {
+    fd = linux::pulse_connect().value();
+    ch = linux::pulse_create_playback(fd, spec, credit).value();
   }
 
   void write(pcmspan block) const {
     const std::span<const std::byte> byte = std::as_bytes(block);
-    for (size_t sent = 0; sent < byte.size();) {
-      const ssize_t written = ::write(fd, byte.data() + sent, byte.size() - sent);
-      sent += static_cast<size_t>(written);
-    }
+    linux::pulse_write(fd, ch, byte, credit);
   }
 
   void close() const {
+    linux::pulse_delete(fd, ch, credit).value();
     ::close(fd);
-    waitpid(pid, nullptr, 0);
   }
 
-  void pause() const { ::kill(pid, SIGSTOP); }
-  void resume() const { ::kill(pid, SIGCONT); }
-
-  void abort() const {
-    ::kill(pid, SIGTERM);
-    ::kill(pid, SIGCONT);
-  }
+  void   pause() const { linux::pulse_cork(fd, ch, true, credit).value(); }
+  void   resume() const { linux::pulse_cork(fd, ch, false, credit).value(); }
+  void   flush() const { linux::pulse_flush(fd, ch, credit).value(); }
+  double delay() const { return linux::pulse_output_delay(fd, ch, spec, credit).value(); }
 };
 
+inline std::optional<Sink> sink;
+
+inline void create_sink() {
+#if defined(__linux__)
+  const SinkSpec spec = linux::pipewire_pulse().value();
+#else
+  static_assert(false);
+#endif
+  sink.emplace(spec);
+  sink->open();
+}
+
 template <typename D, typename T>
-concept Device = requires(const D& d, std::span<const T> block, double hz, size_t nc) {
-  d.open(hz, nc);
+concept Device = requires(const D& d, std::span<const T> block) {
+  d.open();
   d.write(block);
   d.close();
   d.pause();
   d.resume();
-  d.abort();
+  d.flush();
+  { d.spec } -> std::convertible_to<SinkSpec>;
 };
 
-template <Device<env::pcm::shifted> D>
-void close(const D& device) {
-  if (opened) device.close();
-  opened = false;
+using synth::Source;
+
+struct Recording {
+  Pcm            pcm;
+  size_t         nc;
+  Pcm::Resampler reader;
+
+  explicit Recording(Pcm source) : pcm(std::move(source)), nc(pcm.n_ch()) {}
+
+  double x0() const { return pcm.x0(); }
+  bool   done(ms x) const { return x >= pcm.x1(); }
+  void   prepare(double target_rho) { reader = pcm.resampler(target_rho); }
+  void   amplitude_pos(ms x, std::span<double> dst) const { reader.sample(x, dst); }
+};
+
+struct Wave {
+  Spectrum<>            spc;
+  size_t                nc;
+  Spectrum<>::Resampler reader;
+
+  explicit Wave(Spectrum<> source) : spc(std::move(source)), nc(spc.n_ch()) {}
+
+  double x0() const { return spc.x0(); }
+  bool   done(ms x) const { return x >= spc.x1(); }
+  void   prepare(double target_rho) { reader = spc.resampler(target_rho); }
+  void   amplitude_pos(ms x, std::span<double> dst) const { reader.sample(x, dst); }
+};
+
+inline std::mutex                            order_lock;
+inline std::condition_variable_any           order_ready;
+inline std::deque<std::string>               pending_order;
+inline std::mutex                            level_lock;
+inline std::string                           reported_level;
+inline double                                reported_x = 0;
+inline std::chrono::steady_clock::time_point reported_pos;
+inline bool                                  advancing = false;
+inline std::mutex                            voice_lock;
+inline std::jthread                          voice;
+inline std::atomic<bool>                     playing = false;
+
+inline void send_order(std::string order) {
+  {
+    const std::scoped_lock hold(order_lock);
+    pending_order.push_back(std::move(order));
+  }
+  order_ready.notify_all();
 }
 
-template <typename Y>
-void report(const vec<algorithm::db<Y>>& level) {
-  std::string text{env::control::level};
-  for (const algorithm::db<Y>& each : level) text += std::format(" {:.1f}", each.y);
-  text += '\n';
-  ::write(STDOUT_FILENO, text.data(), text.size());
-}
+inline bool order_waiting() { return !pending_order.empty(); }
 
 inline bool ready() {
-  pollfd watch{STDIN_FILENO, POLLIN, 0};
-  return ::poll(&watch, 1, 0) > 0;
+  const std::scoped_lock hold(order_lock);
+  return order_waiting();
 }
 
-inline std::string line() {
+inline std::string next_order() {
+  const std::scoped_lock hold(order_lock);
+  std::string            order = std::move(pending_order.front());
+  pending_order.pop_front();
+  return order;
+}
+
+inline std::optional<std::string> wait_order(std::stop_token stop) {
+  std::unique_lock hold(order_lock);
+  const bool       arrived = order_ready.wait(hold, stop, order_waiting);
+  hold.unlock();
+  if (!arrived) return std::nullopt;
+  return next_order();
+}
+
+inline void report(const vec<db>& level, double heard_x) {
+  std::string text;
+  for (const db& each : level) text += std::format(" {:.1f}", static_cast<double>(each));
+  const std::scoped_lock hold(level_lock);
+  reported_level = std::move(text);
+  reported_x     = heard_x;
+  reported_pos   = std::chrono::steady_clock::now();
+  advancing      = true;
+}
+
+inline double elapsed_ms() {
+  const std::chrono::duration<double, std::milli> since
+    = std::chrono::steady_clock::now() - reported_pos;
+  return advancing ? since.count() : 0;
+}
+
+inline void hold_clock() {
+  const std::scoped_lock hold(level_lock);
+  reported_x += elapsed_ms();
+  advancing = false;
+}
+
+inline void run_clock() {
+  const std::scoped_lock hold(level_lock);
+  reported_pos = std::chrono::steady_clock::now();
+  advancing    = true;
+}
+
+inline std::string current_level() {
+  const std::scoped_lock hold(level_lock);
+  if (reported_level.empty()) return reported_level;
+  const double heard_x = reported_x + elapsed_ms();
+  return std::format("{} {:.3f}{}", env::control::level, heard_x, reported_level);
+}
+
+inline std::string stdin_line() {
   std::string text;
   char        each;
   while (::read(STDIN_FILENO, &each, 1) == 1 && each != '\n') text += each;
@@ -106,31 +202,31 @@ inline vec<std::string> words(const std::string& order) {
   return found;
 }
 
-template <Device<env::pcm::shifted> D, typename Y>
+inline double volume_gain(size_t i, size_t n) {
+  const double i1 = static_cast<double>(n - 1);
+  return static_cast<double>(i) / i1;
+}
+
+template <size_t... i>
+std::array<db, sizeof...(i)> gain_step(std::index_sequence<i...>) {
+  return {db(volume_gain(i, sizeof...(i)), db::lin)...};
+}
+
+template <Device<env::pcm::shifted> D>
 struct PlaybackControl {
   const D&    device;
-  Qtz<Y>      qy;
   size_t      master;
   vec<size_t> step;
   bool        mono;
 
-  std::array<algorithm::db<Y>, env::gain_step> volume
-    = algorithm::gain_step(qy, std::make_index_sequence<env::gain_step>{});
+  std::array<db, env::gain_step> volume = gain_step(std::make_index_sequence<env::gain_step>{});
 
-  Y linear(size_t at) const {
-    if (at == 0) return 0;
-    const Y db = volume[at].y;
-    return static_cast<Y>(std::pow(10.0, db / 20.0));
-  }
+  double linear(size_t at) const { return volume[at][db::lin]; }
 
-  Y gain(size_t c) const {
-    const Y whole   = linear(master);
-    const Y channel = linear(step[c]);
-    return whole * channel;
-  }
+  double gain(size_t c) const { return linear(master) * linear(step[c]); }
 
-  vec<Y> gains() const {
-    vec<Y> each;
+  vec<double> gains() const {
+    vec<double> each;
     for (size_t c = 0; c < step.size(); ++c) each.push_back(gain(c));
     return each;
   }
@@ -154,73 +250,137 @@ struct PlaybackControl {
     return false;
   }
 
-  bool held() {
+  bool held(std::stop_token stop) {
     device.pause();
+    hold_clock();
     while (true) {
-      const std::string order = line();
-      if (order == env::control::stop) return true;
-      if (order == env::control::pause) {
+      const std::optional<std::string> order = wait_order(stop);
+      if (!order || *order == env::control::stop) {
+        device.flush();
         device.resume();
+        return true;
+      }
+      if (*order == env::control::pause) {
+        device.resume();
+        run_clock();
         return false;
       }
-      if (!apply(order)) {
+      if (!apply(*order)) {
+        device.flush();
         device.resume();
         return true;
       }
     }
   }
 
-  bool interrupted() {
+  bool interrupted(std::stop_token stop) {
+    if (stop.stop_requested()) {
+      device.flush();
+      return true;
+    }
     while (ready()) {
-      const std::string order = line();
-      if (order == env::control::stop) return true;
+      const std::string order = next_order();
+      if (order == env::control::stop) {
+        device.flush();
+        return true;
+      }
       if (order == env::control::pause) {
-        if (held()) return true;
+        if (held(stop)) return true;
         continue;
       }
-      if (!apply(order)) return true;
+      if (!apply(order)) {
+        device.flush();
+        return true;
+      }
     }
     return false;
   }
 };
 
-template <Device<env::pcm::shifted> D, typename Y>
-bool play(const D& device, pcmspan xc, size_t nc, double hz, PlaybackControl<D, Y>& control) {
-  const Qtz<double> qx{xc.size() / nc, hz, 0.0};
-  if (!opened || nc != last_nc || hz != last_sample) {
-    close(device);
-    device.open(hz, nc);
-    opened      = true;
-    last_nc     = nc;
-    last_sample = hz;
-  }
-  const size_t block = qx.frame(env::play_block);
-  for (size_t t0 = 0; t0 < qx.n; t0 += block) {
-    if (control.interrupted()) return false;
-    const size_t  nx      = std::min(block, qx.n - t0);
-    const pcmspan source  = xc.subspan(t0 * nc, nx * nc);
-    const vec<Y>  gain    = control.gains();
-    const pcmvec  mixed   = algorithm::xc_mix<env::pcm::shifted, Y>(source, nc, gain, control.mono);
-    const vvec<Y> channel = algorithm::ch_amp<Y>(mixed, nc);
-    vec<algorithm::db<Y>> level;
-    for (const vec<Y>& row : channel) {
-      const auto [y0, y1] = std::ranges::minmax(row);
-      const Y peak        = std::max(-y0, y1);
-      level.push_back({algorithm::db<Y>::ratio(peak), &control.qy});
+template <Source S>
+void playback(std::stop_token stop, S source) {
+  const Sink&           device = *sink;
+  const size_t          full   = env::gain_step - 1;
+  PlaybackControl<Sink> control{device, full, vec<size_t>(source.nc, full), false};
+
+  const size_t nc         = source.nc;
+  const size_t nd         = device.spec.ch;
+  const double rate       = device.spec.hz;
+  const int    bit_device = std::numeric_limits<env::pcm::shifted>::digits + 1;
+  const size_t n_block    = static_cast<size_t>(std::round(env::play_block * rate));
+  const double start_x    = source.x0();
+  source.prepare(rate);
+
+  vec<double> frame(nc);
+  size_t      written = 0;
+  while (!source.done(ms{start_x + static_cast<double>(written) / rate})) {
+    if (control.interrupted(stop)) break;
+
+    const vec<double> gain = control.gains();
+    vvec<double>      buf(nc);
+    for (vec<double>& ch_buf : buf) ch_buf.reserve(n_block);
+    size_t nx = 0;
+    for (; nx < n_block; ++nx) {
+      const ms x{start_x + static_cast<double>(written + nx) / rate};
+      if (source.done(x)) break;
+      source.amplitude_pos(x, frame);
+      for (size_t c = 0; c < nc; ++c) buf[c].push_back(frame[c]);
     }
-    report(level);
-    device.write(mixed);
+    if (nx == 0) break;
+
+    const Qtz  block_qx{nx, rate, start_x + static_cast<double>(written) / rate};
+    Spectrum<> block{buf, block_qx, bit_device, db::wave, Qtz::nyquist(rate)};
+    if (control.mono && nc > 1) {
+      const Spectrum<> mono_spc = block.as(ch::mono, db::wave);
+      for (size_t c = 0; c < nc; ++c) std::ranges::copy(mono_spc.span(0), block.span(c).begin());
+    }
+
+    vec<db> peak_db;
+    for (size_t c = 0; c < nc; ++c) {
+      const double g   = gain[c];
+      double       top = 0.0;
+      for (double& s : block.span(c)) {
+        s *= g;
+        top = std::max(top, std::abs(s));
+      }
+      peak_db.push_back(db{top, db::lin, static_cast<uint8_t>(bit_device)});
+    }
+
+    const Spectrum<env::pcm::shifted> shifted = block.as<env::pcm::shifted>(db::wave, bit_device);
+    const pcmvec                      mix     = shifted.interleaved(nd);
+    device.write(mix);
+    written += nx;
+    const double heard_x = start_x + static_cast<double>(written) / rate - device.delay();
+    report(peak_db, heard_x);
   }
-  return true;
+
+  {
+    const std::scoped_lock hold(level_lock);
+    reported_level.clear();
+  }
+  playing = false;
 }
 
-inline void stream(pcmspan xc, size_t nc, double hz, const Qtz<float>& qy) {
-  const Sink                   sink{env::playback_raw};
-  const size_t                 full = env::gain_step - 1;
-  PlaybackControl<Sink, float> control{sink, qy, full, vec<size_t>(nc, full), false};
-  const bool                   finished = play(sink, xc, nc, hz, control);
-  if (!finished) sink.abort();
-  close(sink);
+inline void stop_playback() {
+  const std::scoped_lock hold(voice_lock);
+  voice = std::jthread();
 }
 
+template <Source S>
+void start_playback(S source) {
+  const std::scoped_lock hold(voice_lock);
+  voice = std::jthread();
+  {
+    const std::scoped_lock pending(order_lock);
+    pending_order.clear();
+  }
+  playing = true;
+  voice   = std::jthread(playback<S>, std::move(source));
+}
+
+inline void forward_stdin_orders() {
+  pollfd watch{STDIN_FILENO, POLLIN, 0};
+  while (playing)
+    if (::poll(&watch, 1, static_cast<int>(env::play_block)) > 0) send_order(stdin_line());
+}
 }
