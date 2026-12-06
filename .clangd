@@ -12,7 +12,7 @@ If:
     qr/qr/.*\.hpp,
     ]
 Diagnostics:
-  Suppress: [no_member, ref_non_value, undeclared_var_use, c23-extensions, typename_requires_specqual,blocks_disable, nonfunction_block_type, expected_capture, expected_qualified_after_typename,expected_expression, expected, unused-parameter, auto_fn_used_before_defined, expected_unqualified_id]
+  Suppress: [no_member, ref_non_value, undeclared_var_use, c23-extensions, typename_requires_specqual,blocks_disable, nonfunction_block_type, expected_capture, expected_qualified_after_typename,expected_expression, expected, unused-parameter, auto_fn_used_before_defined, expected_unqualified_id, expected_lparen_after_type, iterating_expansion_stmt_unsupported, expr_not_cce]
 
 ---
 If:
