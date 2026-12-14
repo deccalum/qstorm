@@ -16,7 +16,7 @@
 
 namespace qstorm::algorithm {
 template <std::ranges::random_access_range X, std::ranges::random_access_range Y>
-double chord_distance(X&& x, Y&& y, size_t i0, size_t i1, size_t i) {
+double chord_distance(X&& x, Y&& y, std::size_t i0, std::size_t i1, std::size_t i) {
   const double dx  = x[i1] - x[i0];
   const double dy  = y[i1] - y[i0];
   const double len = std::hypot(dx, dy);
@@ -24,10 +24,10 @@ double chord_distance(X&& x, Y&& y, size_t i0, size_t i1, size_t i) {
 }
 
 template <std::ranges::random_access_range X, std::ranges::random_access_range Y>
-size_t chord_peak(X&& x, Y&& y, size_t i0, size_t i1) {
-  size_t arg = i0 + 1;
-  double y1  = 0.0;
-  for (size_t i = i0 + 1; i < i1; i++) {
+std::size_t chord_peak(X&& x, Y&& y, std::size_t i0, std::size_t i1) {
+  std::size_t arg = i0 + 1;
+  double      y1  = 0.0;
+  for (std::size_t i = i0 + 1; i < i1; i++) {
     const double distance = chord_distance(x, y, i0, i1, i);
     if (distance > y1) {
       y1  = distance;
@@ -38,10 +38,10 @@ size_t chord_peak(X&& x, Y&& y, size_t i0, size_t i1) {
 }
 
 template <std::ranges::random_access_range X, std::ranges::random_access_range Y>
-void rdp_split(X&& x, Y&& y, double tol, vec<size_t>& vertex, size_t i0, size_t i1) {
+void rdp_split(X&& x, Y&& y, double tol, vec<std::size_t>& vertex, std::size_t i0, std::size_t i1) {
   if (i1 > i0 + 1) {
-    const size_t peak     = chord_peak(x, y, i0, i1);
-    const double distance = chord_distance(x, y, i0, i1, peak);
+    const std::size_t peak     = chord_peak(x, y, i0, i1);
+    const double      distance = chord_distance(x, y, i0, i1, peak);
     if (distance > tol) {
       vertex.push_back(peak);
       rdp_split(x, y, tol, vertex, i0, peak);
@@ -51,9 +51,9 @@ void rdp_split(X&& x, Y&& y, double tol, vec<size_t>& vertex, size_t i0, size_t 
 }
 
 template <std::ranges::random_access_range X, std::ranges::random_access_range Y>
-vec<size_t> rdp(X&& x, Y&& y, double tol) {
-  vec<size_t> vertex{0, std::ranges::size(x) - 1};
-  rdp_split(x, y, tol, vertex, size_t{0}, vertex.back());
+vec<std::size_t> rdp(X&& x, Y&& y, double tol) {
+  vec<std::size_t> vertex{0, std::ranges::size(x) - 1};
+  rdp_split(x, y, tol, vertex, std::size_t{0}, vertex.back());
   std::ranges::sort(vertex);
   return vertex;
 }
@@ -112,26 +112,26 @@ template <typename M>
 std::optional<double>
 otsus_method(std::span<const double> value, std::span<const double> weight, M m) {
   vec<std::pair<double, double>> v;
-  for (size_t i = 0; i < value.size(); ++i) {
+  for (std::size_t i = 0; i < value.size(); ++i) {
     const double x = m.fwd(value[i]);
     if (!std::isfinite(x)) continue;
     v.emplace_back(x, weight[i]);
   }
 
   std::ranges::sort(v);
-  const size_t          n = v.size();
+  const std::size_t     n = v.size();
   std::optional<double> result;
   if (n >= 4) {
-    vec<> moment;
+    vec moment;
     for (const auto& [x, w] : v) moment.push_back(w * x);
-    const vec<>  omega   = run_sum(v, &std::pair<double, double>::second);
-    const vec<>  mu      = run_sum(moment, std::identity{});
+    const vec    omega   = run_sum(v, &std::pair<double, double>::second);
+    const vec    mu      = run_sum(moment, std::identity{});
     const double omega_t = omega.back();
     const double mu_t    = mu.back();
 
-    size_t arg = 1;
-    double y1  = -1.0;
-    for (size_t i = 1; i < n; ++i) {
+    std::size_t arg = 1;
+    double      y1  = -1.0;
+    for (std::size_t i = 1; i < n; ++i) {
       const double w0     = omega[i] / omega_t;
       const double m0     = mu[i] / omega[i];
       const double m1     = (mu_t - mu[i]) / (omega_t - omega[i]);
@@ -152,12 +152,12 @@ otsus_method(std::span<const double> value, std::span<const double> weight, M m)
 }
 
 inline std::optional<vec<>> cholesky_solve(const vvec<>& A, const vec<>& b) {
-  const size_t n = b.size();
-  vvec         L(n, vec<>(n));
-  for (size_t i = 0; i < n; ++i)
-    for (size_t j = 0; j <= i; ++j) {
+  const std::size_t n = b.size();
+  vvec              L(n, vec<>(n));
+  for (std::size_t i = 0; i < n; ++i)
+    for (std::size_t j = 0; j <= i; ++j) {
       double dot = A[i][j];
-      for (size_t k = 0; k < j; ++k) dot -= L[i][k] * L[j][k];
+      for (std::size_t k = 0; k < j; ++k) dot -= L[i][k] * L[j][k];
 
       if (i == j) {
         if (!(dot > 0.0)) return std::nullopt;
@@ -168,15 +168,15 @@ inline std::optional<vec<>> cholesky_solve(const vvec<>& A, const vec<>& b) {
     }
 
   vec y(n);
-  for (size_t i = 0; i < n; ++i) {
+  for (std::size_t i = 0; i < n; ++i) {
     double dot = b[i];
-    for (size_t k = 0; k < i; ++k) dot -= L[i][k] * y[k];
+    for (std::size_t k = 0; k < i; ++k) dot -= L[i][k] * y[k];
     y[i] = dot / L[i][i];
   }
   vec x(n);
-  for (size_t i = n; i-- > 0;) {
+  for (std::size_t i = n; i-- > 0;) {
     double dot = y[i];
-    for (size_t k = i + 1; k < n; ++k) dot -= L[k][i] * x[k];
+    for (std::size_t k = i + 1; k < n; ++k) dot -= L[k][i] * x[k];
     x[i] = dot / L[i][i];
   }
 
@@ -184,35 +184,35 @@ inline std::optional<vec<>> cholesky_solve(const vvec<>& A, const vec<>& b) {
 }
 
 inline vec<> levinson_next(const vec<>& a, const vec<>& autocorr, double& error) {
-  const size_t m   = a.size();
-  double       acc = autocorr[m];
-  for (size_t k = 1; k < m; ++k) acc += a[k] * autocorr[m - k];
+  const std::size_t m   = a.size();
+  double            acc = autocorr[m];
+  for (std::size_t k = 1; k < m; ++k) acc += a[k] * autocorr[m - k];
   const double reflection = -acc / error;
-  vec<>        next(m + 1);
+  vec          next(m + 1);
   next[0] = 1.0;
-  for (size_t k = 1; k < m; ++k) next[k] = a[k] + reflection * a[m - k];
+  for (std::size_t k = 1; k < m; ++k) next[k] = a[k] + reflection * a[m - k];
   next[m] = reflection;
   error *= 1.0 - reflection * reflection;
   return next;
 }
 
-inline vec<size_t> complete_linkage(const vvec<>& similarity, const vvec<bool>& related) {
-  const size_t n = similarity.size();
-  vvec<size_t> member;
-  for (size_t i = 0; i < n; ++i) member.push_back({i});
+inline vec<std::size_t> complete_linkage(const vvec<>& similarity, const vvec<bool>& related) {
+  const std::size_t n = similarity.size();
+  vvec<std::size_t> member;
+  for (std::size_t i = 0; i < n; ++i) member.push_back({i});
 
   bool merged = true;
   while (merged) {
-    merged      = false;
-    double best = -k::INF<>;
-    size_t into = 0;
-    size_t from = 0;
-    for (size_t a = 0; a < member.size(); ++a)
-      for (size_t b = a + 1; b < member.size(); ++b) {
+    merged           = false;
+    double      best = -k::INF<>;
+    std::size_t into = 0;
+    std::size_t from = 0;
+    for (std::size_t a = 0; a < member.size(); ++a)
+      for (std::size_t b = a + 1; b < member.size(); ++b) {
         bool   every = true;
         double least = k::INF<>;
-        for (size_t i : member[a])
-          for (size_t j : member[b]) {
+        for (std::size_t i : member[a])
+          for (std::size_t j : member[b]) {
             every = every && related[i][j];
             least = std::min(least, similarity[i][j]);
           }
@@ -231,34 +231,34 @@ inline vec<size_t> complete_linkage(const vvec<>& similarity, const vvec<bool>& 
     }
   }
 
-  vec<size_t> set(n);
-  for (const vec<size_t>& each : member) {
-    const size_t first = *std::ranges::min_element(each);
-    for (size_t i : each) set[i] = first;
+  vec<std::size_t> set(n);
+  for (const vec<std::size_t>& each : member) {
+    const std::size_t first = *std::ranges::min_element(each);
+    for (std::size_t i : each) set[i] = first;
   }
 
   return set;
 }
 
 inline vcomplex<> polynomial_root(std::span<const double> polynomial) {
-  const size_t p       = polynomial.size() - 1;
-  const double round   = 2.0 * p * k::eps;
-  const double product = std::abs(polynomial[p] / polynomial[0]);
-  const double radius  = std::pow(product, 1.0 / p);
-  vcomplex<>   root;
-  for (size_t i = 0; i < p; ++i) {
+  const std::size_t p       = polynomial.size() - 1;
+  const double      round   = 2.0 * p * k::eps;
+  const double      product = std::abs(polynomial[p] / polynomial[0]);
+  const double      radius  = std::pow(product, 1.0 / p);
+  vcomplex          root;
+  for (std::size_t i = 0; i < p; ++i) {
     const double angle = k::tau * i / p + k::pi / (2.0 * p);
     root.push_back(std::polar(radius, angle));
   }
 
-  for (size_t done = 0; done < p;) {
+  for (std::size_t done = 0; done < p;) {
     done = 0;
-    for (size_t i = 0; i < p; ++i) {
+    for (std::size_t i = 0; i < p; ++i) {
       const double size = std::abs(root[i]);
       complex      value{1.0, 0.0};
       complex      slope{0.0, 0.0};
       double       bound = 1.0;
-      for (size_t k = 1; k <= p; ++k) {
+      for (std::size_t k = 1; k <= p; ++k) {
         const double coefficient = polynomial[k] / polynomial[0];
 
         slope = slope * root[i] + value;
@@ -272,7 +272,7 @@ inline vcomplex<> polynomial_root(std::span<const double> polynomial) {
       }
 
       complex repel{0.0, 0.0};
-      for (size_t j = 0; j < p; ++j)
+      for (std::size_t j = 0; j < p; ++j)
         if (j != i) repel += 1.0 / (root[i] - root[j]);
       const complex newton = value / slope;
       root[i] -= newton / (1.0 - newton * repel);
@@ -285,7 +285,7 @@ inline vcomplex<> polynomial_root(std::span<const double> polynomial) {
 inline vvec<> pole_polynomial(const vec<>& autocorr) {
   vvec<> polynomial{vec<>{1.0}};
   double error = autocorr[0];
-  for (size_t m = 1; m < autocorr.size(); ++m) {
+  for (std::size_t m = 1; m < autocorr.size(); ++m) {
     double      next_error = error;
     const vec<> next       = levinson_next(polynomial.back(), autocorr, next_error);
     if (!(next_error > 0.0)) break;
@@ -315,19 +315,18 @@ template <typename T, std::size_t N>
 std::array<T, N> cramers_rule(const std::array<std::array<T, N>, N>& A, const std::array<T, N>& b) {
   const T          a_det = determinant(A);
   std::array<T, N> x{};
-  for (size_t col = 0; col < N; ++col) {
+  for (std::size_t col = 0; col < N; ++col) {
     std::array<std::array<T, N>, N> Ai = A;
-    for (size_t row = 0; row < N; ++row) Ai[row][col] = b[row];
+    for (std::size_t row = 0; row < N; ++row) Ai[row][col] = b[row];
     x[col] = determinant(Ai) / a_det;
   }
 
   return x;
 }
 
-/// \return
-/// - a: curvature (quadratic)
-/// - b: initial slope at x=0 (linear)
-/// - c: y-intercept (constant)
+/// - `a`: curvature (quadratic)
+/// - `b`: initial slope at x=0 (linear)
+/// - `c`: y-intercept (constant)
 template <typename X = double, typename Y = double, typename S = double>
 struct Quadratic {
   double a, b, c;
@@ -462,7 +461,7 @@ point_quad_anchor(R&& pt, decltype(Quadratic<X, Y, S>::c) y0, decltype(Quadratic
 template <typename X = double, typename Y = double, typename S = double,
           std::ranges::random_access_range R>
 typename Quadratic<X, Y, S>::Error
-quadratic_error(R&& source, size_t i0, size_t i1, std::optional<double> y0 = std::nullopt,
+quadratic_error(R&& source, std::size_t i0, std::size_t i1, std::optional<double> y0 = std::nullopt,
                 std::optional<double> y1 = std::nullopt) {
   const auto i      = std::ranges::begin(source);
   const auto slice  = std::ranges::subrange(i + i0, i + i1 + 1);
@@ -487,39 +486,40 @@ quadratic_error(R&& source, size_t i0, size_t i1, std::optional<double> y0 = std
 
 template <typename X = double, typename Y = double, typename S = double,
           std::ranges::random_access_range R>
-vec<typename Quadratic<X, Y, S>::Knot> linked_knot(R&& source, std::span<const size_t> breakpoint) {
+vec<typename Quadratic<X, Y, S>::Knot>
+linked_knot(R&& source, std::span<const std::size_t> breakpoint) {
   if (breakpoint.size() < 2) return {};
 
-  const auto   i   = std::ranges::begin(source);
-  const size_t m   = breakpoint.size() - 1;
-  const size_t dim = 2 * m + 1;
+  const auto        i   = std::ranges::begin(source);
+  const std::size_t m   = breakpoint.size() - 1;
+  const std::size_t dim = 2 * m + 1;
 
   vvec<> A(dim, vec<>(dim, 0.0));
   vec<>  b(dim, 0.0);
 
   vec<> xk(m + 1);
-  for (size_t k = 0; k <= m; ++k) {
+  for (std::size_t k = 0; k <= m; ++k) {
     const auto [px, py] = i[breakpoint[k]];
     (void)py;
     xk[k] = px;
   }
 
-  for (size_t k = 0; k < m; ++k) {
-    const size_t i0  = k == 0 ? breakpoint[k] : breakpoint[k] + 1;
-    const size_t i1  = breakpoint[k + 1];
-    const double len = xk[k + 1] - xk[k];
+  for (std::size_t k = 0; k < m; ++k) {
+    const std::size_t i0  = k == 0 ? breakpoint[k] : breakpoint[k] + 1;
+    const std::size_t i1  = breakpoint[k + 1];
+    const double      len = xk[k + 1] - xk[k];
 
-    const std::array<size_t, 3> idx = {k, k + 1, m + 1 + k};
+    const std::array<std::size_t, 3> idx = {k, k + 1, m + 1 + k};
 
-    for (size_t j = i0; j <= i1; ++j) {
+    for (std::size_t j = i0; j <= i1; ++j) {
       const auto [px, py] = i[j];
       const double u      = (px - xk[k]) / len;
 
       const std::array<double, 3> phi = {1.0 - u, u, u * (u - 1.0)};
 
-      for (size_t r = 0; r < 3; ++r) {
+      for (std::size_t r = 0; r < 3; ++r) {
         b[idx[r]] += phi[r] * py;
-        for (size_t c = 0; c < 3; ++c) A[idx[r]][idx[c]] += phi[r] * phi[c];
+        for (std::size_t c = 0; c < 3; ++c) A[idx[r]][idx[c]] += phi[r] * phi[c];
       }
     }
 
@@ -531,7 +531,7 @@ vec<typename Quadratic<X, Y, S>::Knot> linked_knot(R&& source, std::span<const s
 
   vec<> s_l(m);
   vec<> s_r(m);
-  for (size_t k = 0; k < m; ++k) {
+  for (std::size_t k = 0; k < m; ++k) {
     const double dy  = (*coeff)[k + 1] - (*coeff)[k];
     const double a   = (*coeff)[m + 1 + k];
     const double len = xk[k + 1] - xk[k];
@@ -541,7 +541,7 @@ vec<typename Quadratic<X, Y, S>::Knot> linked_knot(R&& source, std::span<const s
   }
 
   vec<typename Quadratic<X, Y, S>::Knot> knot(m + 1);
-  for (size_t k = 0; k <= m; ++k) {
+  for (std::size_t k = 0; k <= m; ++k) {
     double slope = 0.0;
     if (k == 0)
       slope = s_l[0];
@@ -584,7 +584,7 @@ double neg_cross_error(R slice, typename Quadratic<X, Y, S>::Knot c0,
 template <typename X = double, typename Y = double, typename S = double,
           std::ranges::random_access_range R>
 typename Quadratic<X, Y, S>::Cross
-span_crosspoint(R&& source, size_t i0, size_t i1, typename Quadratic<X, Y, S>::Knot c0,
+span_crosspoint(R&& source, std::size_t i0, std::size_t i1, typename Quadratic<X, Y, S>::Knot c0,
                 typename Quadratic<X, Y, S>::Knot c1) {
   const double x0 = c0.x;
   const double x1 = c1.x;
@@ -602,6 +602,91 @@ span_crosspoint(R&& source, size_t i0, size_t i1, typename Quadratic<X, Y, S>::K
   using Slice     = std::remove_cvref_t<decltype(slice)>;
   const double xc = section_peak_ref(neg_cross_error<X, Y, S, Slice>, lo, hi, slice, c0, c1);
   return cross_quadratic<X, Y, S>(c0, c1, xc);
+}
+
+inline bool
+lower_merge_step(const Quadratic<>::Merge& a, const Quadratic<>::Merge& b, double zero_tol) {
+  const bool a_zero = a.delta_sse <= zero_tol;
+  const bool b_zero = b.delta_sse <= zero_tol;
+  if (a_zero && b_zero) return a.bend < b.bend;
+  if (a_zero != b_zero) return a_zero;
+  return a.delta_sse < b.delta_sse;
+}
+
+template <std::ranges::random_access_range R>
+Quadratic<>::Merge span_merge_step(R&& source, const vec<std::size_t>& breakpoint,
+                                   const vec<Quadratic<>::Error>& span, std::size_t k) {
+  const auto        i  = std::ranges::begin(source);
+  const std::size_t ia = breakpoint[k - 1];
+  const std::size_t ib = breakpoint[k];
+  const std::size_t ic = breakpoint[k + 1];
+
+  const auto [xa, ya] = i[ia];
+  const auto [xb, yb] = i[ib];
+  const auto [xc, yc] = i[ic];
+
+  const double ya_val = ya;
+  const double yb_val = yb;
+  const double yc_val = yc;
+
+  const double dx      = xc - xa;
+  const double u       = dx > 0.0 ? (xb - xa) / dx : 0.0;
+  const double chord_y = ya_val + (yc_val - ya_val) * u;
+
+  const Quadratic<>::Error merged = quadratic_error(source, ia, ic, ya_val, yc_val);
+
+  const double split_sse = span[k - 1].sse + span[k].sse;
+  const double delta_sse = std::max(0.0, merged.sse - split_sse);
+  return {merged, delta_sse, std::abs(yb_val - chord_y)};
+}
+
+template <std::ranges::random_access_range R>
+  requires std::ranges::sized_range<R>
+vec<std::size_t> bic_quadratic_breakpoints(R&& source, double variance) {
+  const std::size_t n = std::ranges::size(source);
+  vec<std::size_t>  breakpoint(n);
+  for (std::size_t i = 0; i < n; ++i) breakpoint[i] = i;
+  if (n < 2 || breakpoint.size() <= 2) return breakpoint;
+
+  const auto              it = std::ranges::begin(source);
+  const std::size_t       m  = breakpoint.size() - 1;
+  vec<Quadratic<>::Error> span(m);
+  for (std::size_t k = 0; k < m; ++k) {
+    const auto [xa, ya] = it[breakpoint[k]];
+    const auto [xb, yb] = it[breakpoint[k + 1]];
+    (void)xa;
+    (void)xb;
+    span[k] = quadratic_error(source, breakpoint[k], breakpoint[k + 1], ya, yb);
+  }
+
+  vec<Quadratic<>::Merge> step(breakpoint.size());
+  for (std::size_t k = 1; k + 1 < breakpoint.size(); ++k)
+    step[k] = span_merge_step(source, breakpoint, span, k);
+
+  const double zero_tol = k::eps * std::max(variance, k::eps);
+  while (breakpoint.size() > 2) {
+    std::size_t target = 1;
+    for (std::size_t k = 2; k + 1 < breakpoint.size(); ++k)
+      if (lower_merge_step(step[k], step[target], zero_tol)) target = k;
+
+    const double split_sse = span[target - 1].sse + span[target].sse;
+    const bool   improves  = variance > 0.0 ? bic_cost(step[target].merged.sse, variance, 1.0, n)
+                                                <= bic_cost(split_sse, variance, 4.0, n)
+                                            : step[target].delta_sse <= zero_tol;
+    if (!improves) break;
+
+    breakpoint.erase(breakpoint.begin() + static_cast<std::ptrdiff_t>(target));
+    span[target - 1] = step[target].merged;
+    span.erase(span.begin() + static_cast<std::ptrdiff_t>(target));
+    step.erase(step.begin() + static_cast<std::ptrdiff_t>(target));
+
+    if (target > 1 && target < breakpoint.size())
+      step[target - 1] = span_merge_step(source, breakpoint, span, target - 1);
+    if (target + 1 < breakpoint.size())
+      step[target] = span_merge_step(source, breakpoint, span, target);
+  }
+
+  return breakpoint;
 }
 
 inline vec<int> hungarian_assign(const vvec<>& cost) {
@@ -669,61 +754,65 @@ inline vec<int> hungarian_assign(const vvec<>& cost) {
 }
 
 inline vec<int> greedy_assign(const vvec<>& cost) {
-  const size_t row_count = cost.size();
-  const size_t col_count = row_count > 0 ? cost[0].size() : 0;
-  vec<int>     match(row_count, -1);
+  const std::size_t row_count = cost.size();
+  const std::size_t col_count = row_count > 0 ? cost[0].size() : 0;
+  vec<int>          match(row_count, -1);
   if (row_count == 0 || col_count == 0) return match;
 
   vec<bool> row_taken(row_count, false);
   vec<bool> col_taken(col_count, false);
   for (;;) {
-    double lowest_cost = 0.0;
-    size_t lowest_row  = 0;
-    int    lowest_col  = -1;
-    for (size_t row = 0; row < row_count; ++row) {
+    double      lowest_cost = 0.0;
+    std::size_t lowest_row  = 0;
+    int         lowest_col  = -1;
+
+    for (std::size_t row = 0; row < row_count; ++row) {
       if (row_taken[row]) continue;
-      for (size_t col = 0; col < col_count; ++col) {
+      for (std::size_t col = 0; col < col_count; ++col) {
         if (col_taken[col] || cost[row][col] >= lowest_cost) continue;
         lowest_cost = cost[row][col];
         lowest_row  = row;
         lowest_col  = static_cast<int>(col);
       }
     }
+
     if (lowest_col == -1) break;
     row_taken[lowest_row] = true;
     col_taken[lowest_col] = true;
     match[lowest_row]     = lowest_col;
   }
+
   return match;
 }
 
-inline void open_track(vvec<int>& track, vec<size_t>& last_step, size_t n, size_t i, int item) {
+inline void
+open_track(vvec<int>& track, vec<std::size_t>& last_step, std::size_t n, std::size_t i, int item) {
   track.emplace_back(n, -1);
   track.back()[i] = item;
   last_step.push_back(i);
 }
 
 template <typename F>
-inline vvec<int> cosine_track(const vvvec<>& step, double threshold, size_t gap, F assign) {
+inline vvec<int> cosine_track(const vvvec<>& step, double threshold, std::size_t gap, F assign) {
   if (step.empty()) return {};
-  const size_t n = step.size();
-  vvec<int>    track;
-  vec<size_t>  last_step;
+  const std::size_t n = step.size();
+  vvec<int>         track;
+  vec<std::size_t>  last_step;
   for (int item = 0; item < static_cast<int>(step[0].size()); ++item)
     open_track(track, last_step, n, 0, item);
 
-  for (size_t i = 1; i < n; ++i) {
-    vec<size_t> active;
-    for (size_t t = 0; t < track.size(); ++t)
+  for (std::size_t i = 1; i < n; ++i) {
+    vec<std::size_t> active;
+    for (std::size_t t = 0; t < track.size(); ++t)
       if (i - last_step[t] <= gap) active.push_back(t);
 
-    const size_t item_count = step[i].size();
-    vvec<>       cost(active.size(), vec<>(item_count, 0.0));
-    for (size_t row = 0; row < active.size(); ++row) {
-      const size_t prev_step = last_step[active[row]];
-      const int    prev_item = track[active[row]][prev_step];
-      const vec<>& prev      = step[prev_step][prev_item];
-      for (size_t col = 0; col < item_count; ++col) {
+    const std::size_t item_count = step[i].size();
+    vvec              cost(active.size(), vec<>(item_count, 0.0));
+    for (std::size_t row = 0; row < active.size(); ++row) {
+      const std::size_t prev_step = last_step[active[row]];
+      const int         prev_item = track[active[row]][prev_step];
+      const vec<>&      prev      = step[prev_step][prev_item];
+      for (std::size_t col = 0; col < item_count; ++col) {
         const vec<>& curr = step[i][col];
         const double sim  = cosine(prev, curr);
         if (sim >= threshold) cost[row][col] = -sim;
@@ -732,7 +821,7 @@ inline vvec<int> cosine_track(const vvvec<>& step, double threshold, size_t gap,
 
     const vec<int> match = assign(cost);
     vec<bool>      taken(item_count, false);
-    for (size_t row = 0; row < active.size(); ++row) {
+    for (std::size_t row = 0; row < active.size(); ++row) {
       const int col = match[row];
       if (col >= 0) {
         track[active[row]][i]  = col;
@@ -754,6 +843,8 @@ inline bool divergence_decreased(X0 x0, X1 x1, N n) {
   const double round = x0 * n * k::eps;
   return x1 < x0 - round;
 }
+
+inline double meyer_transition(double u) { return u * u * u * (10.0 - 15.0 * u + 6.0 * u * u); }
 }
 
 namespace qstorm { using quad = struct algorithm::Quadratic<double, double, double>; }

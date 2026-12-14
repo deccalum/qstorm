@@ -1,89 +1,62 @@
 #include "atom/atom_thunder.h"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstddef>
-#include <cstdlib>
-#include <vector>
 
 #include "algorithm/dsp_envelope.h"
 #include "algorithm/math_scalar.h"
 
 namespace qstorm::atom::thunder {
-db silence(db floor, double factor) {
+namespace {
+struct MeanRun {
+  double      tot = 0.0;
+  std::size_t n   = 0;
+  ms          x{0};
+
+  void   add(double v) { tot += v; ++n; }
+  double mean() const { return tot / n; }
+  void   reset(ms at) { tot = 0.0; n = 0; x = at; }
+};
+db silence(const Signal<>& window, db floor, db y_noise, double factor) {
   const double axis  = window.y0();
-  const double depth = y::noise - axis;
+  const double depth = y_noise - axis;
   const double bound = axis + factor * depth;
-  return {std::max<double>(floor, bound), db::log};
+  return db{std::max<double>(floor, bound), db::log};
 }
 
 double hold(double span_x, db peak, db floor, double scale, double decay) {
   const double y_rise   = peak - floor;
-  double       rise_scl = y_rise * y_rise * scale;
+  const double rise_scl = y_rise * y_rise * scale;
   return rise_scl * (1.0 + decay / std::log(span_x + 1.0));
 }
 
-double reach(double climb_x, db peak, db floor, double exponent) {
+double reach(const Signal<>& window, double climb_x, db peak, db floor, double exponent) {
   const double axis   = window.y0();
   const double height = peak - axis;
   const double depth  = floor - axis;
   return height == 0.0 ? climb_x : climb_x * std::pow(height / depth, -exponent);
 }
 
-bool rising(db level, db floor, double split) {
+bool rising(const Signal<>& window, db level, db floor, double split) {
   const double axis   = window.y0();
   const double height = level - axis;
   const double depth  = floor - axis;
   return height / depth >= split;
 }
 
-void fractional_ascent(const Factor& factor) {
-  double tot      = 0;
-  size_t n        = 0;
-  double rise_tot = 0;
-  xy::rise_run.x.clear();
-  xy::rise_run.y.clear();
-
-  size_t i0 = window.x_axis().clamp_index(x::start);
-  if (i0 < window.size() && window.x_axis()[i0] < x::start) ++i0;
-  for (auto it = window.begin() + static_cast<std::ptrdiff_t>(i0); it < window.end(); ++it) {
-    const auto [i, level] = *it;
-    tot += level;
-    ++n;
-    y::floor = tot / n;
-    y::floor = silence(y::floor, factor.silence.value());
-    y::floor = std::min<double>(y::floor, y::noise);
-
-    xy::rise_run.x.push_back(i);
-    xy::rise_run.y.push_back(level);
-    rise_tot += level;
-    y::cross = rise_tot / xy::rise_run.y.size();
-
-    const double elapsed = i - x::start;
-    const double held    = i - xy::rise_run.x.front();
-    const double frac    = hold(elapsed, y::cross, y::floor, factor.scale, factor.decay);
-    if (held < frac) continue;
-
-    if (rising(y::cross, y::floor, factor.split) && !noise(xy::rise_run.x.front(), i, factor)) {
-      x::cross = xy::rise_run.x.front();
-      return;
-    }
-    xy::rise_run.x.clear();
-    xy::rise_run.y.clear();
-    rise_tot = 0;
-  }
-
-  x::cross = ms{x::extent};
+bool settled_below(const Signal<>& window, db level, db floor, const Factor& factor) {
+  return factor.settle ? !rising(window, level, floor, *factor.settle) : level <= floor;
 }
 
-bool noise(ms from, ms to, const Factor& factor) {
-  const double stretch    = to - from;
-  double       before_tot = 0;
-  size_t       before_n   = 0;
-  const size_t idx0       = window.x_axis().clamp_index(from);
-  for (size_t idx = idx0; idx-- > 0;) {
-    const auto [i, level] = window.begin()[static_cast<std::ptrdiff_t>(idx)];
+bool noise(const Signal<>& window, ms from, ms to, const Factor& factor, const Root& r) {
+  const double      stretch    = to - from;
+  double            before_tot = 0;
+  std::size_t       before_n   = 0;
+  const std::size_t idx0       = window.x_axis().clamp_index(from);
+  for (std::size_t idx = idx0; idx-- > 0;) {
+    const std::ptrdiff_t  d           = idx;
+    const auto [i, level]             = window.begin()[d];
     if (from - i > stretch) break;
     before_tot += level;
     ++before_n;
@@ -91,297 +64,298 @@ bool noise(ms from, ms to, const Factor& factor) {
   if (before_n == 0) return false;
 
   const double before    = before_tot / before_n;
-  const double range     = y::cross - y::floor;
+  const double range     = r.cross.y - r.floor;
   const double tolerance = factor.range * range;
-  return std::abs(y::cross - before) <= tolerance;
+  return std::abs(r.cross.y - before) <= tolerance;
 }
 
-ms fractional_threshold(Factor& factor, double patience) {
-  const double stretch = xy::rise_run.x.back() - xy::rise_run.x.front();
-  double       blk_tot = 0;
-  size_t       block_n = 0;
-  ms           block_x = x::peak;
-  double       run_tot = 0;
-  size_t       run_n   = 0;
-  ms           run_x   = x::peak;
-  bool         above   = false;
-  bool         below   = false;
-  xy::peak_run.x.assign(1, x::peak);
-  xy::peak_run.y.assign(1, y::peak);
+void fractional_ascent(const Signal<>& window, const Factor& factor, db y_noise, Root& r,
+                       k::pt<vec<ms>, vec<db>>& rise_run) {
+  double      tot      = 0;
+  std::size_t n        = 0;
+  double      rise_tot = 0;
+  rise_run.x.clear();
+  rise_run.y.clear();
 
-  const size_t i0 = window.x_axis().clamp_index(x::peak);
-  for (auto it = window.begin() + static_cast<std::ptrdiff_t>(i0); it < window.end(); ++it) {
+  std::size_t i0 = window.x_axis().clamp_index(r.walk);
+  if (i0 < window.size() && window.x_axis()[i0] < r.walk) ++i0;
+  const std::ptrdiff_t d0 = i0;
+  for (auto it = window.begin() + d0; it < window.end(); ++it) {
+    const auto [i, level] = *it;
+    tot += level;
+    ++n;
+    r.floor = tot / n;
+    if (factor.silence) r.floor = silence(window, r.floor, y_noise, *factor.silence);
+    r.floor = std::min<double>(r.floor, y_noise);
+
+    rise_run.x.push_back(i);
+    rise_run.y.push_back(level);
+    rise_tot += level;
+    r.cross.y = rise_tot / rise_run.y.size();
+
+    const double elapsed = i - r.walk;
+    const double held    = i - rise_run.x.front();
+    const double frac    = hold(elapsed, r.cross.y, r.floor, factor.scale, factor.decay);
+    if (held < frac) continue;
+
+    if (rising(window, r.cross.y, r.floor, factor.split)
+        && !noise(window, rise_run.x.front(), i, factor, r)) {
+      r.cross.x = rise_run.x.front();
+      return;
+    }
+    rise_run.x.clear();
+    rise_run.y.clear();
+    rise_tot = 0;
+  }
+
+  r.cross.x = ms{window.x1()};
+}
+
+void fractional_threshold(const Signal<>& window, const Factor& factor, double stretch,
+                          double patience, Root& r) {
+  MeanRun blk{0.0, 0, r.peak.x};
+  MeanRun run{0.0, 0, r.peak.x};
+  bool    above = false;
+  bool    below = false;
+
+  const std::ptrdiff_t d0 = window.x_axis().clamp_index(r.peak.x);
+  for (auto it = window.begin() + d0; it < window.end(); ++it) {
     const auto [i, sample_y] = *it;
-    blk_tot += sample_y;
-    ++block_n;
-    if (i - block_x < stretch) continue;
+    blk.add(sample_y);
+    if (i - blk.x < stretch) continue;
 
-    const double mean = blk_tot / block_n;
+    const double mean    = blk.mean();
+    const double y_range = r.peak.y - r.floor;
     if (!above && !below) {
-      const double y_decline = y::peak - mean;
-      const double x_decline = i - x::peak;
-      above                  = mean >= y::peak;
-      below                  = !above && y_decline / y::range > patience / x_decline;
-      run_x                  = block_x;
-      run_tot                = 0;
-      run_n                  = 0;
+      const double y_decline = r.peak.y - mean;
+      const double x_decline = i - r.peak.x;
+      above                  = mean >= r.peak.y;
+      below                  = !above && y_decline / y_range > patience / x_decline;
+      run.reset(blk.x);
     }
     if (above || below) {
-      run_tot += mean;
-      ++run_n;
-      const db     level{run_tot / run_n, db::log};
+      run.add(mean);
+      const db     level{run.mean(), db::log};
       const double length
-        = hold(i - x::start, above ? level : y::peak, y::floor, factor.scale, factor.decay);
-      if (i - run_x >= length) {
-        if (above && level >= y::peak) {
-          y::peak = level;
-          x::peak = run_x;
-          xy::peak_run.x.push_back(run_x);
-          xy::peak_run.y.push_back(level);
+        = hold(i - r.walk, above ? level : r.peak.y, r.floor, factor.scale, factor.decay);
+      if (i - run.x >= length) {
+        if (above && level >= r.peak.y) {
+          r.peak.y = level;
+          r.peak.x = run.x;
         }
         if (below) {
-          const double y_decline = y::peak - level;
-          const double x_decline = i - x::peak;
-          factor.decline         = y_decline / y::range;
-          factor.tolerance       = patience / x_decline;
-          if (factor.decline > factor.tolerance) return i;
+          const double y_decline = r.peak.y - level;
+          const double x_decline = i - r.peak.x;
+          const double decline   = y_decline / (r.peak.y - r.floor);
+          const double tolerance = patience / x_decline;
+          if (decline > tolerance) return;
         }
         above = false;
         below = false;
       }
     }
-    blk_tot = 0;
-    block_n = 0;
-    block_x = i;
+    blk.reset(i);
   }
-  return ms{x::extent};
 }
 
 // Rewind to find the physical start of the transient below the floor, bounded by
 // `hold` so onset cannot drift back further than the attack's own climb warrants.
-void absolute_attack(const Factor& factor) {
-  const double stretch = xy::rise_run.x.back() - xy::rise_run.x.front();
-  const double climb   = x::peak - x::cross;
-  const double cap     = reach(climb, y::peak, y::floor, factor.exponent);
+void absolute_attack(const Signal<>& window, const Factor& factor, double stretch, Root& r) {
+  const double climb = r.peak.x - r.cross.x;
+  const double cap   = reach(window, climb, r.peak.y, r.floor, factor.exponent);
 
   ms limit = window.x0();
-  if (x::cross - cap > limit) limit = x::cross - cap;
-  ms     edge    = x::cross;
-  ms     run_x   = x::cross;
-  size_t run_n   = 0;
-  bool   quiet   = false;
-  bool   held    = false;
-  double run_tot = 0;
-  double blk_tot = 0;
-  size_t block_n = 0;
-  double mean    = y::cross;
+  if (r.cross.x - cap > limit) limit = ms{r.cross.x - cap};
+  MeanRun blk{0.0, 0, r.cross.x};
+  MeanRun run{0.0, 0, r.cross.x};
+  bool    quiet = false;
+  bool    held  = false;
+  double  mean  = r.cross.y;
 
-  const size_t idx0 = window.x_axis().clamp_index(x::cross);
-  for (size_t idx = idx0 + 1; idx-- > 0;) {
-    const auto [i, level] = window.begin()[static_cast<std::ptrdiff_t>(idx)];
+  const std::size_t idx0 = window.x_axis().clamp_index(r.cross.x);
+  for (std::size_t idx = idx0 + 1; idx-- > 0;) {
+    const std::ptrdiff_t  d           = idx;
+    const auto [i, level]             = window.begin()[d];
     if (i <= limit) break;
-    blk_tot += level;
-    ++block_n;
-    if (edge - i >= stretch) {
-      mean = blk_tot / block_n;
-      if (!quiet && mean <= y::floor) {
-        quiet   = true;
-        run_x   = edge;
-        run_tot = 0;
-        run_n   = 0;
+    blk.add(level);
+    if (blk.x - i >= stretch) {
+      mean = blk.mean();
+      if (!quiet && mean <= r.floor) {
+        quiet = true;
+        run.reset(blk.x);
       }
       if (quiet) {
-        run_tot += mean;
-        ++run_n;
-        const double length = hold(x::cross - i, y::peak, y::floor, factor.scale, factor.decay);
-        if (run_x - i >= length) {
-          held = run_tot / run_n <= y::floor;
+        run.add(mean);
+        const double length = hold(r.cross.x - i, r.peak.y, r.floor, factor.scale, factor.decay);
+        if (run.x - i >= length) {
+          held = run.mean() <= r.floor;
           if (held) break;
           quiet = false;
         }
       }
-      blk_tot = 0;
-      block_n = 0;
-      edge    = i;
+      blk.reset(i);
     }
   }
-  x::onset = held ? run_x : edge;
-  y::onset = held ? run_tot / run_n : mean;
+  r.onset.x = held ? run.x : blk.x;
+  r.onset.y = held ? run.mean() : mean;
 }
 
-void ascent(Factor& factor) {
-  x::peak = x::cross;
-  y::peak = y::cross;
+void ascent(const Signal<>& window, const Factor& factor, double stretch, Root& r) {
+  r.peak = r.cross;
 
-  const double patience_cross = (x::cross - x::start) * factor.patience;
-  fractional_threshold(factor, patience_cross);
-  absolute_attack(factor);
+  const double patience_cross = (r.cross.x - r.walk) * factor.patience;
+  fractional_threshold(window, factor, stretch, patience_cross, r);
+  absolute_attack(window, factor, stretch, r);
 
-  const double patience_onset = x::rise * factor.patience;
-  fractional_threshold(factor, patience_onset);
+  const double patience_onset = (r.peak.x - r.onset.x) * factor.patience;
+  fractional_threshold(window, factor, stretch, patience_onset, r);
 }
 
-bool descent(const Factor& factor) {
-  const double stretch    = xy::rise_run.x.back() - xy::rise_run.x.front();
-  const double length     = hold(x::rise + stretch, y::peak, y::floor, factor.fall, factor.decay);
-  const double window_end = x::peak + length;
+bool descent(const Signal<>& window, const Factor& factor, double stretch, Root& r, ms& x_end) {
+  const double length
+    = hold((r.peak.x - r.onset.x) + stretch, r.peak.y, r.floor, factor.fall, factor.decay);
+  const double window_end = r.peak.x + length;
   while (true) {
     const double held
-      = std::max(stretch, hold(x::peak - x::start, y::peak, y::floor, factor.scale, factor.decay));
-    vec    xs;
-    vec    ys;
-    double blk_tot = 0;
-    size_t block_n = 0;
-    ms     block_x = x::peak;
-    double run_tot = 0;
-    size_t run_n   = 0;
-    ms     run_x   = x::peak;
-    double y1      = y::peak;
-    ms     arg     = x::peak;
+      = std::max(stretch, hold(r.peak.x - r.walk, r.peak.y, r.floor, factor.scale, factor.decay));
+    vec     xs;
+    vec     ys;
+    MeanRun blk{0.0, 0, r.peak.x};
+    MeanRun run{0.0, 0, r.peak.x};
+    double  y1  = r.peak.y;
+    ms      arg = r.peak.x;
 
-    const size_t i0 = window.x_axis().clamp_index(x::peak);
-    for (auto it = window.begin() + static_cast<std::ptrdiff_t>(i0); it < window.end(); ++it) {
+    const std::ptrdiff_t d0 = window.x_axis().clamp_index(r.peak.x);
+    for (auto it = window.begin() + d0; it < window.end(); ++it) {
       const auto [i, level] = *it;
       if (i > window_end) break;
-      blk_tot += level;
-      ++block_n;
-      if (i - block_x < stretch) continue;
+      blk.add(level);
+      if (i - blk.x < stretch) continue;
 
-      const double mean = blk_tot / block_n;
-      xs.push_back((block_x + i) / 2);
+      const double mean = blk.mean();
+      xs.push_back((blk.x + i) / 2);
       ys.push_back(mean);
-      run_tot += mean;
-      ++run_n;
-      if (i - run_x >= held) {
-        const double run_mean = run_tot / run_n;
+      run.add(mean);
+      if (i - run.x >= held) {
+        const double run_mean = run.mean();
         if (run_mean > y1) {
           y1  = run_mean;
-          arg = run_x;
+          arg = run.x;
         }
-        run_tot = 0;
-        run_n   = 0;
-        run_x   = i;
+        run.reset(i);
       }
-      blk_tot = 0;
-      block_n = 0;
-      block_x = i;
+      blk.reset(i);
     }
     if (xs.size() < 2) return false;
 
-    const double n     = static_cast<double>(xs.size());
+    const double n     = xs.size();
     const double xbar  = algorithm::average(xs);
     const double ybar  = algorithm::average(ys);
     const double slope = algorithm::slope(xs, ys);
 
     if (slope >= 0) {
-      if (y1 <= y::peak) return false;
-      y::peak = y1;
-      x::peak = arg;
+      if (y1 <= r.peak.y) return false;
+      r.peak.y = y1;
+      r.peak.x = arg;
       continue;
     }
 
     double residual = 0;
-    for (size_t i = 0; i < xs.size(); ++i) {
+    for (std::size_t i = 0; i < xs.size(); ++i) {
       const double yhat = ybar + slope * (xs[i] - xbar);
       residual += (ys[i] - yhat) * (ys[i] - yhat);
     }
     residual = std::sqrt(residual / n);
 
     const double yhat_drop = -slope * (xs.back() - xs.front());
-    const double at_peak   = ybar + slope * (x::peak - xbar);
-    const double to_floor  = at_peak - y::floor;
+    const double peak_hat  = ybar + slope * (r.peak.x - xbar);
+    const double to_floor  = peak_hat - r.floor;
     if (yhat_drop <= residual || to_floor <= 0) return false;
 
-    x::end = x::peak + to_floor / -slope;
+    x_end = ms{r.peak.x + to_floor / -slope};
     return true;
   }
 }
 
-void sustain(const Factor& factor) {
-  const double stretch = xy::rise_run.x.back() - xy::rise_run.x.front();
-  const double width   = factor.release * (x::end - x::peak);
-  const double limit   = x::end + width;
-  double       blk_tot = 0;
-  size_t       block_n = 0;
-  ms           block_x = x::peak;
-  ms           run_x   = x::peak;
-  double       run_tot = 0;
-  size_t       run_n   = 0;
-  bool         quiet   = false;
+void sustain(const Signal<>& window, const Factor& factor, double stretch, Root& r, ms x_end) {
+  const double width = factor.release * (x_end - r.peak.x);
+  const double limit = x_end + width;
+  MeanRun      blk{0.0, 0, r.peak.x};
+  MeanRun      run{0.0, 0, r.peak.x};
+  bool         quiet = false;
 
-  const size_t i0 = window.x_axis().clamp_index(x::peak);
-  for (auto it = window.begin() + static_cast<std::ptrdiff_t>(i0); it < window.end(); ++it) {
+  const std::ptrdiff_t d0 = window.x_axis().clamp_index(r.peak.x);
+  for (auto it = window.begin() + d0; it < window.end(); ++it) {
     const auto [i, level] = *it;
     if (i >= limit) {
-      x::sustain = x::end - width;
+      r.sustain.x = ms{x_end - width};
       return;
     }
-    blk_tot += level;
-    ++block_n;
-    if (i - block_x < stretch) continue;
+    blk.add(level);
+    if (i - blk.x < stretch) continue;
 
-    const db mean{blk_tot / block_n, db::log};
-    if (!quiet && !rising(mean, y::floor, factor.settle.value())) {
-      quiet   = true;
-      run_x   = block_x;
-      run_tot = 0;
-      run_n   = 0;
+    const db mean = db{blk.mean(), db::log};
+    if (!quiet && settled_below(window, mean, r.floor, factor)) {
+      quiet = true;
+      run.reset(blk.x);
     }
     if (quiet) {
-      run_tot += mean;
-      ++run_n;
-      const double length = hold(i - x::onset, y::peak, y::floor, factor.scale, factor.decay);
-      if (i - run_x >= length) {
-        y::sustain = run_tot / run_n;
-        if (!rising(y::sustain, y::floor, factor.settle.value())) {
-          x::sustain = run_x;
+      run.add(mean);
+      const double length = hold(i - r.onset.x, r.peak.y, r.floor, factor.scale, factor.decay);
+      if (i - run.x >= length) {
+        r.sustain.y = run.mean();
+        if (settled_below(window, r.sustain.y, r.floor, factor)) {
+          r.sustain.x = run.x;
           return;
         }
         quiet = false;
       }
     }
-    blk_tot = 0;
-    block_n = 0;
-    block_x = i;
+    blk.reset(i);
   }
-  x::sustain = ms{x::extent};
+  r.sustain.x = ms{window.x1()};
+}
 }
 
-vec<Root> root(const Spectrum<>& spc, Factor factor, vec<ADSR>& adsr) {
-  window                            = spc;
-  x::start                          = window.x0();
-  const k::pt<size_t, double> crest = algorithm::envelope_peak(window);
-  double                      tot   = 0;
-  double                      pwr   = 0;
-  size_t                      n     = 0;
-  for (auto [x, level] : window) {
+vec<Root> root(const Signal<>& spc, const Factor& factor, vec<ADSR>& adsr) {
+  const double                     extent = spc.x1();
+  const k::pt<std::size_t, double> crest  = algorithm::envelope_peak(spc);
+  double                           tot    = 0;
+  double                           pwr    = 0;
+  std::size_t                      n      = 0;
+  for (auto [x, level] : spc) {
     (void)x;
     tot += level;
     pwr += level[db::pow];
     ++n;
   }
   const double plain = tot / n - crest.y;
-  y::noise           = crest.y + algorithm::noise_floor(window, plain);
+  const db     y_noise{crest.y + algorithm::noise_floor(spc, plain), db::log};
 
-  vec<Root> out;
-  while (x::start < x::extent) {
-    fractional_ascent(factor);
-    if (x::cross >= x::extent) break;
+  Root r{};
+  r.walk = spc.x0();
+  k::pt<vec<ms>, vec<db>> rise_run;
+  vec<Root>               extracted;
+  while (r.walk < extent) {
+    fractional_ascent(spc, factor, y_noise, r, rise_run);
+    if (r.cross.x >= extent) break;
 
-    ascent(factor);
-    bool keep = descent(factor);
+    const double stretch = rise_run.x.back() - rise_run.x.front();
+    ascent(spc, factor, stretch, r);
+    ms   x_end{0};
+    bool keep = descent(spc, factor, stretch, r, x_end);
     if (keep) {
-      absolute_attack(factor);
-      sustain(factor);
-      const double width = factor.release * (x::end - x::peak);
-      keep               = x::sustain >= x::end - width && x::sustain <= x::end + width;
-      x::end             = x::sustain;
+      absolute_attack(spc, factor, stretch, r);
+      sustain(spc, factor, stretch, r, x_end);
+      const double width = factor.release * (x_end - r.peak.x);
+      keep               = r.sustain.x >= x_end - width && r.sustain.x <= x_end + width;
+      x_end              = r.sustain.x;
     }
     if (keep) {
-      const double least = hold(x::end - x::onset, y::peak, y::floor, factor.end, factor.decay);
-      if (x::end - x::peak < least) x::end = x::peak + least;
-      if (x::end > x::extent) x::end = ms{x::extent};
-      const Spectrum<> span = window[x::onset, x::end];
+      const double least = hold(x_end - r.onset.x, r.peak.y, r.floor, factor.end, factor.decay);
+      if (x_end - r.peak.x < least) x_end = ms{r.peak.x + least};
+      if (x_end > extent) x_end = ms{extent};
+      const Signal<> span = spc[r.onset.x, x_end];
       double           nrg  = 0;
       for (auto [x, level] : span) {
         (void)x;
@@ -389,30 +363,25 @@ vec<Root> root(const Spectrum<>& spc, Factor factor, vec<ADSR>& adsr) {
       }
       const double center = algorithm::temporal_centroid(span);
 
-      const std::array<quad, 3> curve = algorithm::bound_quadratic(
-        window, {x::onset, x::peak, x::sustain, x::end}, {y::onset, y::peak, y::sustain});
-
-      out.push_back(Root{});
-      adsr.push_back(ADSR{
-        .x0      = x::onset,
-        .peak    = x::peak,
-        .sustain = x::sustain,
-        .x1      = x::end,
-        .y1      = y::floor,
-        .attack  = curve[0],
-        .decay   = curve[1],
-        .release = curve[2],
+      const ADSR::Bound bound{
+        .x0      = r.onset.x,
+        .peak    = r.peak.x,
+        .sustain = r.sustain.x,
+        .x1      = x_end,
+        .y1      = r.floor,
         .energy  = nrg / pwr,
         .center  = ms{center},
-      });
+      };
+      extracted.push_back(r);
+      adsr.push_back(ADSR{bound, {}});
     }
 
-    const ms next = keep ? x::end : xy::rise_run.x.back();
-    if (next > x::start)
-      x::start = next;
+    const ms next = keep ? x_end : rise_run.x.back();
+    if (next > r.walk)
+      r.walk = next;
     else
-      x::start = ms{x::start + window.x_axis().step()};
+      r.walk = ms{r.walk + spc.x_axis().step()};
   }
-  return out;
+  return extracted;
 }
 }

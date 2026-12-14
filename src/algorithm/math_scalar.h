@@ -25,13 +25,13 @@ constexpr double sum(R&& r, P p = {}) {
 }
 
 template <std::ranges::forward_range R>
-constexpr size_t argmax(R&& r) {
+constexpr std::size_t argmax(R&& r) {
   auto distance = std::ranges::distance(std::ranges::begin(r), std::ranges::max_element(r));
   return distance;
 }
 
 template <std::ranges::forward_range R>
-constexpr size_t argmin(R&& r) {
+constexpr std::size_t argmin(R&& r) {
   auto distance = std::ranges::distance(std::ranges::begin(r), std::ranges::min_element(r));
   return distance;
 }
@@ -49,9 +49,9 @@ vec<> difference(R&& r, P p) {
 
 template <std::ranges::random_access_range R>
 double difference(R&& pt) {
-  const size_t n     = std::ranges::size(pt);
-  double       total = 0.0;
-  for (size_t i = 0; i + 3 < n; ++i) {
+  const std::size_t n     = std::ranges::size(pt);
+  double            total = 0.0;
+  for (std::size_t i = 0; i + 3 < n; ++i) {
     const auto [x0, y0] = pt[i];
     const auto [x1, y1] = pt[i + 1];
     const auto [x2, y2] = pt[i + 2];
@@ -78,14 +78,28 @@ vec<> run_sum(R&& r, P p = {}) {
 
 template <std::ranges::input_range R, typename P = std::identity>
 constexpr double average(R&& r, P p = {}) {
-  double tot = 0.0;
-  size_t n   = 0;
+  double      tot = 0.0;
+  std::size_t n   = 0;
   for (auto&& e : r) {
     const double x = std::invoke(p, e);
     tot += x;
     ++n;
   }
   return tot / n;
+}
+
+template <std::ranges::input_range R, typename P = std::identity>
+vec<> moving_average(R&& r, std::size_t radius, P p = {}) {
+  const vec         total = run_sum(r, p);
+  const std::size_t n     = total.size() - 1;
+  vec<>             smooth(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    const std::size_t i0    = i >= radius ? i - radius : 0;
+    const std::size_t i1    = std::min(n, i + radius + 1);
+    const double      count = i1 - i0;
+    smooth[i]               = (total[i1] - total[i0]) / count;
+  }
+  return smooth;
 }
 
 template <std::ranges::input_range R, std::ranges::input_range W>
@@ -122,16 +136,16 @@ vec<std::ranges::range_value_t<R>> sort(R&& r) {
 template <std::ranges::input_range R>
 double percentile(R&& r, double fraction) {
   const std::vector v     = sort(r);
-  const size_t      n     = v.size();
-  const size_t      rank  = fraction * n;
-  const size_t      index = std::min(n - 1, rank);
+  const std::size_t n     = v.size();
+  const std::size_t rank  = fraction * n;
+  const std::size_t index = std::min(n - 1, rank);
   return v.at(index);
 }
 
 template <std::ranges::input_range R>
 double median(R&& r) {
   const std::vector v   = sort(r);
-  const size_t      mid = v.size() / 2;
+  const std::size_t mid = v.size() / 2;
   const double      m0  = v.at((v.size() - 1) / 2);
   const double      m1  = v.at(mid);
   return (m0 + m1) / 2.0;
@@ -143,10 +157,10 @@ double median(R&& r) {
 }
 
 template <std::ranges::forward_range R, typename P>
-double variance(R&& r, P p, size_t d) {
+double variance(R&& r, P p, std::size_t d) {
   const double mean = average(r, p);
   double       tot  = 0.0;
-  size_t       n    = 0;
+  std::size_t  n    = 0;
   for (auto&& e : r) {
     const double x     = std::invoke(p, e);
     const double delta = x - mean;
@@ -161,7 +175,7 @@ double covariance(X&& x, Y&& y) {
   const double xbar = average(x);
   const double ybar = average(y);
   double       tot  = 0.0;
-  size_t       n    = 0;
+  std::size_t  n    = 0;
   for (auto&& [xi, yi] : std::views::zip(x, y)) {
     const double dx = xi - xbar;
     const double dy = yi - ybar;
@@ -180,9 +194,9 @@ double slope(X&& x, Y&& y) {
 
 template <std::ranges::forward_range Y>
 double slope(Y&& y, double dx) {
-  const size_t n = std::ranges::distance(y);
-  vec          x(n);
-  for (size_t i = 0; i < n; ++i) x[i] = i * dx;
+  const std::size_t n = std::ranges::distance(y);
+  vec               x(n);
+  for (std::size_t i = 0; i < n; ++i) x[i] = i * dx;
   return slope(x, y);
 }
 
@@ -210,8 +224,8 @@ double cosine(X&& x, Y&& y) {
 
 template <std::ranges::input_range R, typename P = std::identity>
 double average_below(R&& r, double threshold, P p = {}) {
-  double tot = 0.0;
-  size_t n   = 0;
+  double      tot = 0.0;
+  std::size_t n   = 0;
   for (auto&& e : r) {
     const double x = std::invoke(p, e);
     if (x >= threshold) continue;
@@ -301,7 +315,7 @@ double kurtosis(R&& r, P p = {}) {
   const double mean = average(r, p);
   double       mu2  = 0.0;
   double       mu4  = 0.0;
-  size_t       n    = 0;
+  std::size_t  n    = 0;
   for (auto&& e : r) {
     const double d  = std::invoke(p, e) - mean;
     const double d2 = d * d;
@@ -315,11 +329,11 @@ double kurtosis(R&& r, P p = {}) {
 }
 
 template <typename T>
-size_t centroid_index(std::span<const T> t) {
+std::size_t centroid_index(std::span<const T> t) {
   const double mean = average(t);
   double       tot  = 0.0;
-  size_t       n    = 0;
-  for (size_t i = 0; i < t.size(); ++i) {
+  std::size_t  n    = 0;
+  for (std::size_t i = 0; i < t.size(); ++i) {
     if (t[i] < mean) continue;
     tot += i;
     ++n;
@@ -339,13 +353,13 @@ inline double itakura_saito(double observed, double expected) {
 }
 
 // TODO: turn generic and/or overload
-inline vec<> normalize(std::span<const double> residual, size_t block) {
-  vec<> normalized;
-  for (size_t i0 = 0; i0 + block <= residual.size(); i0 += block) {
+inline vec<> normalize(std::span<const double> residual, std::size_t block) {
+  vec normalized;
+  for (std::size_t i0 = 0; i0 + block <= residual.size(); i0 += block) {
     double power = 0.0;
-    for (size_t i = i0; i < i0 + block; ++i) power += residual[i] * residual[i];
+    for (std::size_t i = i0; i < i0 + block; ++i) power += residual[i] * residual[i];
     const double rms = std::sqrt(power / block);
-    for (size_t i = i0; i < i0 + block; ++i) normalized.push_back(residual[i] / rms);
+    for (std::size_t i = i0; i < i0 + block; ++i) normalized.push_back(residual[i] / rms);
   }
   return normalized;
 }
@@ -370,24 +384,54 @@ constexpr double squared_error(R&& pt, F&& fn, double x0 = 0.0) {
   return total;
 }
 
-inline double bic_cost(double sse, double variance, double dof, size_t n) {
+inline double bic_cost(double sse, double variance, double dof, std::size_t n) {
   return sse / variance + dof * std::log(n);
 }
 
 template <typename T>
-vec<> series_autocorr(std::span<const T> v, size_t lags) {
+vec<> series_autocorr(std::span<const T> v, std::size_t lags) {
   double energy = 0.0;
   for (double each : v) energy += each * each;
   vec<> autocorr;
-  for (size_t lag = 1; lag <= lags; ++lag) {
+  for (std::size_t lag = 1; lag <= lags; ++lag) {
     double tot = 0.0;
-    for (size_t i = 0; i + lag < v.size(); ++i) tot += v[i] * v[i + lag];
+    for (std::size_t i = 0; i + lag < v.size(); ++i) tot += v[i] * v[i + lag];
     autocorr.push_back(tot / energy);
   }
   return autocorr;
 }
 
+template <typename Y>
+Y rms(std::span<const Y> level) {
+  Y pwr = 0;
+  for (Y each : level) pwr += each * each;
+  const Y n = level.size();
+  return std::sqrt(pwr / n);
+}
+
 inline double effective_penalty(double total, double effective) {
   return total / effective * std::log(effective);
 }
+
+template <std::floating_point T>
+inline T sinc(T x) {
+  if (std::abs(x) <= std::sqrt(k::min_normal<T>)) return T{1};
+  const T px = k::pi_v<T> * x;
+  return std::sin(px) / px;
+}
+
+template <std::floating_point T>
+constexpr T wrap_unit(T p) {
+  const T w = p - std::floor(p);
+  return w >= T{1} ? T{0} : w;
+}
+
+template <std::floating_point T>
+constexpr T hermite4(T y0, T y1, T y2, T y3, T f) {
+  const T c1 = T{0.5} * (y2 - y0);
+  const T c2 = y0 - T{2.5} * y1 + T{2} * y2 - T{0.5} * y3;
+  const T c3 = T{0.5} * (y3 - y0) + T{1.5} * (y1 - y2);
+  return ((c3 * f + c2) * f + c1) * f + y1;
+}
+
 }

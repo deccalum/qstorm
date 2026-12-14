@@ -18,22 +18,25 @@
 #include "algorithm/math_scalar.h"
 #include "algorithm/math_solver.h"
 
-namespace qstorm::algorithm::dist {
+namespace qstorm::algorithm {
+namespace dist {
 // clang-format off
-struct Normal          {double mean;     double sigma;};
-struct Lognormal       {double mu;       double sigma;};
-struct Gamma           {double shape;    double scale;};
-struct Weibull         {double shape;    double scale;};
-struct Exponential     {double rate;                  };
-struct ChiSquared      {double dof;                   };
-struct ExtremeValue    {double location; double scale;};
-struct Cauchy          {double location; double scale;};
-struct Uniform         {double x0;          double x1;};
-struct PiecewiseLinear {vec<k::pt<>>         pt;};
-struct StudentT        {double dof; double location; double scale;};
-struct Binary          {double x0; double x1; double p;};
-using Distribution = std::variant<Normal, Lognormal, Gamma, Weibull, Exponential, ChiSquared, ExtremeValue, Cauchy, StudentT, PiecewiseLinear, Uniform, Binary>;
+struct Normal       {double mean;     double sigma;};
+struct Lognormal    {double mu;       double sigma;};
+struct Gamma        {double shape;    double scale;};
+struct Weibull      {double shape;    double scale;};
+struct Exponential  {double rate;                  };
+struct ChiSquared   {double dof;                   };
+struct ExtremeValue {double location; double scale;};
+struct Cauchy       {double location; double scale;};
+struct Uniform      {double x0;          double x1;};
+struct PiecewiseLin {vec<k::pt<>>         pt;};
+struct StudentT     {double dof; double location; double scale;};
+struct Binary       {double x0; double x1; double p;};
+}
+using Distribution = std::variant<dist::Normal, dist::Lognormal, dist::Gamma, dist::Weibull, dist::Exponential, dist::ChiSquared, dist::ExtremeValue, dist::Cauchy, dist::StudentT, dist::PiecewiseLin, dist::Uniform, dist::Binary>;
 
+namespace dist {
 inline double cdf(const Normal& dist, double x)       { return 0.5*std::erfc(-(x - dist.mean) / (dist.sigma*k::sqrt2)); }
 inline double cdf(const Lognormal& dist, double x)    { return x <= 0.0 ? 0.0 : 0.5*std::erfc(-(std::log(x) - dist.mu) / (dist.sigma*k::sqrt2)); }
 inline double cdf(const Gamma& dist, double x)        { return x <= 0.0 ? 0.0 : gamma_p(dist.shape, x / dist.scale); }
@@ -52,7 +55,7 @@ inline double cdf(const StudentT& dist, double x) {
   return 0.5 + std::copysign(0.5 * ib, t);
 }
 
-inline double cdf(const PiecewiseLinear& dist, double x) {
+inline double cdf(const PiecewiseLin& dist, double x) {
   const auto hi  = std::ranges::upper_bound(dist.pt, x, {}, &k::pt<>::x);
   double     cdf = 0.0;
   if (hi == dist.pt.begin())
@@ -74,8 +77,38 @@ double cdf_inverse(const T& dist, double u, double x0, double x1) {
   return bisect(family_cdf, bracket[0], bracket[1], u, dist);
 }
 
+inline double quantile(const Normal& dist, double u) {
+  constexpr double p_lo = 0.02425;
+  constexpr double p_hi = 1.0 - p_lo;
+
+  constexpr double a[6] = {-3.969683028665376e+01, +2.209460984245205e+02, -2.759285104469687e+02,
+                           +1.383577518672690e+02, -3.066479806614716e+01, +2.506628277459239e+00};
+  constexpr double b[5] = {-5.447609879822406e+01, +1.615858368580409e+02, -1.556989798598866e+02,
+                           +6.680131188771972e+01, -1.328068155288572e+01};
+  constexpr double c[6] = {-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00,
+                           -2.549732539343734e+00, +4.374664141464968e+00, +2.938163982698783e+00};
+  constexpr double d[4]
+    = {7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00, 3.754408661907416e+00};
+
+  double z = 0.0;
+  if (u < p_lo || u > p_hi) {
+    const bool   upper = u > p_hi;
+    const double t     = std::sqrt(-2.0 * std::log(upper ? 1.0 - u : u));
+    const double num   = (((((c[0] * t + c[1]) * t + c[2]) * t + c[3]) * t + c[4]) * t + c[5]);
+    const double den   = ((((d[0] * t + d[1]) * t + d[2]) * t + d[3]) * t + 1.0);
+    z                  = upper ? -(num / den) : (num / den);
+  }
+  else {
+    const double t   = u - 0.5;
+    const double r   = t * t;
+    const double num = (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * t;
+    const double den = (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0);
+    z                = num / den;
+  }
+  return dist.mean + dist.sigma * z;
+}
+
 // clang-format off
-inline double quantile(const Normal&       dist, double u) { return cdf_inverse(dist, u, dist.mean - dist.sigma, dist.mean + dist.sigma);         }
 inline double quantile(const Lognormal&    dist, double u) { return std::exp(quantile(Normal{dist.mu, dist.sigma}, u));                           }
 inline double quantile(const Gamma&        dist, double u) { return cdf_inverse(dist, u, 0.0, dist.shape * dist.scale);                           }
 inline double quantile(const Weibull&      dist, double u) { return dist.scale * std::pow(-std::log1p(-u), 1.0 / dist.shape);                     }
@@ -88,7 +121,7 @@ inline double quantile(const Uniform&      dist, double u) { return dist.x0 + u 
 inline double quantile(const Binary&       dist, double u) { return u < 1.0 - dist.p ? dist.x0 : dist.x1;                                         }
 // clang-format on
 
-inline double quantile(const PiecewiseLinear& dist, double u) {
+inline double quantile(const PiecewiseLin& dist, double u) {
   const auto hi = std::ranges::upper_bound(dist.pt, u, {}, &k::pt<>::y);
   double     x  = 0.0;
   if (hi == dist.pt.begin())
@@ -103,7 +136,7 @@ inline double quantile(const PiecewiseLinear& dist, double u) {
   return x;
 }
 
-template <size_t I = 0>
+template <std::size_t I = 0>
 double quantile(const Distribution& dist, double u) {
   if constexpr (I + 1 < std::variant_size_v<Distribution>) {
     if (dist.index() != I) return quantile<I + 1>(dist, u);
@@ -111,7 +144,7 @@ double quantile(const Distribution& dist, double u) {
   return quantile(std::get<I>(dist), u);
 }
 
-template <size_t I = 0>
+template <std::size_t I = 0>
 double cdf(const Distribution& dist, double x) {
   if constexpr (I + 1 < std::variant_size_v<Distribution>) {
     if (dist.index() != I) return cdf<I + 1>(dist, x);
@@ -119,14 +152,14 @@ double cdf(const Distribution& dist, double x) {
   return cdf(std::get<I>(dist), x);
 }
 
-inline std::optional<Normal> estimate(std::type_identity<Normal>, std::span<const double> v) {
+inline opt<Normal> estimate(std::type_identity<Normal>, std::span<const double> v) {
   const double mean = average(v);
   const double sd   = std::sqrt(variance(v, std::identity{}, 0));
   return Normal{mean, sd};
 }
 
-inline std::optional<Lognormal> estimate(std::type_identity<Lognormal>, std::span<const double> v) {
-  std::optional<Lognormal> lognormal;
+inline opt<Lognormal> estimate(std::type_identity<Lognormal>, std::span<const double> v) {
+  opt<Lognormal> lognormal;
   if (v.front() > 0.0) {
     vec log;
     for (const double x : v) log.push_back(std::log(x));
@@ -137,8 +170,8 @@ inline std::optional<Lognormal> estimate(std::type_identity<Lognormal>, std::spa
   return lognormal;
 }
 
-inline std::optional<Gamma> estimate(std::type_identity<Gamma>, std::span<const double> v) {
-  std::optional<Gamma> gamma;
+inline opt<Gamma> estimate(std::type_identity<Gamma>, std::span<const double> v) {
+  opt<Gamma> gamma;
   if (v.front() > 0.0) {
     const double mean = average(v);
     const double vari = variance(v, std::identity{}, 0);
@@ -153,38 +186,58 @@ inline double weibull_cv(double shape) {
   return std::sqrt(std::exp(log_g2 - 2.0 * log_g1) - 1.0);
 }
 
-inline std::optional<Weibull> estimate(std::type_identity<Weibull>, std::span<const double> v) {
-  std::optional<Weibull> weibull;
+inline opt<Weibull> estimate(std::type_identity<Weibull>, std::span<const double> v) {
+  opt<Weibull> weibull;
   if (v.front() > 0.0) {
-    const double mean  = average(v);
-    const double sd    = std::sqrt(variance(v, std::identity{}, 0));
-    const double cv    = sd / mean;
-    const double shape = bisect(weibull_cv, k::WeibullShapeLo, k::WeibullShapeHi, cv);
-    const double scale = mean / std::tgamma(1.0 + 1.0 / shape);
-    weibull            = Weibull{shape, scale};
+    const double mean = average(v);
+    const double sd   = std::sqrt(variance(v, std::identity{}, 0));
+    const double cv   = sd / mean;
+
+    if (cv > 0.0) {
+      double lo = 1.0;
+      double hi = 1.0;
+
+      while (weibull_cv(lo) < cv && lo > k::min_normal<>) {
+        const double next_lo = lo * 0.5;
+        if (!std::isfinite(weibull_cv(next_lo))) {
+          lo = next_lo;
+          break;
+        }
+        lo = next_lo;
+      }
+
+      while (weibull_cv(hi) > cv) {
+        const double next_hi = hi * 2.0;
+        const double next_cv = weibull_cv(next_hi);
+        hi                   = next_hi;
+        if (!(next_cv > 0.0)) break;
+      }
+
+      const double shape = bisect(weibull_cv, lo, hi, cv);
+      const double scale = mean * std::exp(-std::lgamma(1.0 + 1.0 / shape));
+      weibull            = Weibull{shape, scale};
+    }
   }
+
   return weibull;
 }
 
-inline std::optional<Exponential>
-estimate(std::type_identity<Exponential>, std::span<const double> v) {
-  return v.front() <= 0.0 ? std::nullopt : std::optional{Exponential{1.0 / average(v)}};
+inline opt<Exponential> estimate(std::type_identity<Exponential>, std::span<const double> v) {
+  return v.front() <= 0.0 ? std::nullopt : opt{Exponential{1.0 / average(v)}};
 }
 
-inline std::optional<ChiSquared>
-estimate(std::type_identity<ChiSquared>, std::span<const double> v) {
-  return v.front() <= 0.0 ? std::nullopt : std::optional{ChiSquared{average(v)}};
+inline opt<ChiSquared> estimate(std::type_identity<ChiSquared>, std::span<const double> v) {
+  return v.front() <= 0.0 ? std::nullopt : opt{ChiSquared{average(v)}};
 }
 
-inline std::optional<ExtremeValue>
-estimate(std::type_identity<ExtremeValue>, std::span<const double> v) {
+inline opt<ExtremeValue> estimate(std::type_identity<ExtremeValue>, std::span<const double> v) {
   const double mean  = average(v);
   const double sd    = std::sqrt(variance(v, std::identity{}, 0));
   const double scale = sd * std::sqrt(6.0) / k::pi;
   return ExtremeValue{mean - std::numbers::egamma * scale, scale};
 }
 
-inline std::optional<Cauchy> estimate(std::type_identity<Cauchy>, std::span<const double> v) {
+inline opt<Cauchy> estimate(std::type_identity<Cauchy>, std::span<const double> v) {
   return Cauchy{median(v), (percentile(v, 0.75) - percentile(v, 0.25)) / 2.0};
 }
 
@@ -206,7 +259,7 @@ inline StudentT student_t_dof(std::span<const double> v, double dof, const Stude
   StudentT dist{dof, start.location, start.scale};
   double   likelihood = student_t(dist, v);
   while (true) {
-    vec<> sample_weight;
+    vec sample_weight;
     for (double x : v) {
       const double t    = (x - dist.location) / dist.scale;
       const double each = (dof + 1.0) / (dof + t * t);
@@ -215,7 +268,7 @@ inline StudentT student_t_dof(std::span<const double> v, double dof, const Stude
 
     const double location   = weighted_average(v, sample_weight);
     double       dispersion = 0.0;
-    for (size_t i = 0; i < v.size(); ++i) {
+    for (std::size_t i = 0; i < v.size(); ++i) {
       const double d = v[i] - location;
       dispersion += sample_weight[i] * d * d;
     }
@@ -266,9 +319,9 @@ inline StudentT student_t_max(std::span<const double> v, const StudentT& start) 
   return student_t_dof(v, std::exp(log_dof), start);
 }
 
-inline std::optional<StudentT> estimate(std::type_identity<StudentT>, std::span<const double> v) {
-  const double            kurt = kurtosis(v, std::identity{});
-  std::optional<StudentT> student_t;
+inline opt<StudentT> estimate(std::type_identity<StudentT>, std::span<const double> v) {
+  const double  kurt = kurtosis(v, std::identity{});
+  opt<StudentT> student_t;
   if (kurt > 0.0) {
     const double   dof   = 4.0 + 6.0 / kurt;
     const double   var   = variance(v, std::identity{}, 0);
@@ -279,42 +332,41 @@ inline std::optional<StudentT> estimate(std::type_identity<StudentT>, std::span<
   return student_t;
 }
 
-inline std::optional<PiecewiseLinear>
-estimate(std::type_identity<PiecewiseLinear>, std::span<const double> v) {
-  const double                   n  = v.size();
-  const double                   x0 = v.front();
-  const double                   dx = v.back() - x0;
-  std::optional<PiecewiseLinear> piecewiselinear;
+inline opt<PiecewiseLin> estimate(std::type_identity<PiecewiseLin>, std::span<const double> v) {
+  const double      n  = v.size();
+  const double      x0 = v.front();
+  const double      dx = v.back() - x0;
+  opt<PiecewiseLin> piecewiselin;
   if (dx > 0.0) {
     vec x(v.size());
     vec y(v.size());
-    for (size_t i = 0; i < v.size(); ++i) {
+    for (std::size_t i = 0; i < v.size(); ++i) {
       x[i] = (v[i] - x0) / dx;
       y[i] = (i + 0.5) / n;
     }
 
-    const vec<size_t> vertex = rdp(x, y, k::PiecewiseTolerance);
-    vec<k::pt<>>      pt(vertex.size());
-    for (size_t i = 0; i < vertex.size(); ++i) pt[i] = {v[vertex[i]], y[vertex[i]]};
-    piecewiselinear = PiecewiseLinear{pt};
+    const vec<std::size_t> vertex = rdp(x, y, 1.0 / n);
+    vec<k::pt<>>           pt(vertex.size());
+    for (std::size_t i = 0; i < vertex.size(); ++i) pt[i] = {v[vertex[i]], y[vertex[i]]};
+    piecewiselin = PiecewiseLin{pt};
   }
 
-  return piecewiselinear;
+  return piecewiselin;
 }
 
-inline std::optional<Uniform> estimate(std::type_identity<Uniform>, std::span<const double> v) {
+inline opt<Uniform> estimate(std::type_identity<Uniform>, std::span<const double> v) {
   const auto [x0, x1] = std::ranges::minmax(v);
-  std::optional<Uniform> uniform;
+  opt<Uniform> uniform;
   if (x1 > x0) uniform = Uniform{x0, x1};
   return uniform;
 }
 
-inline std::optional<Binary> estimate(std::type_identity<Binary>, std::span<const double> v) {
-  const auto [x0, x1]            = std::ranges::minmax(v);
-  const size_t          low      = std::ranges::count(v, x0);
-  const size_t          high     = std::ranges::count(v, x1);
-  const bool            two_kind = x1 > x0 && low + high == v.size();
-  std::optional<Binary> binary;
+inline opt<Binary> estimate(std::type_identity<Binary>, std::span<const double> v) {
+  const auto [x0, x1]        = std::ranges::minmax(v);
+  const std::size_t low      = std::ranges::count(v, x0);
+  const std::size_t high     = std::ranges::count(v, x1);
+  const bool        two_kind = x1 > x0 && low + high == v.size();
+  opt<Binary>       binary;
   if (two_kind) binary = Binary{x0, x1, static_cast<double>(high) / v.size()};
   return binary;
 }
@@ -330,7 +382,7 @@ inline vec<Distribution> estimate_all(std::span<const double> v) {
   if (auto dist = estimate(std::type_identity<ExtremeValue>{}, v)) d.push_back(*dist);
   if (auto dist = estimate(std::type_identity<Cauchy>{}, v)) d.push_back(*dist);
   if (auto dist = estimate(std::type_identity<StudentT>{}, v)) d.push_back(*dist);
-  if (auto dist = estimate(std::type_identity<PiecewiseLinear>{}, v)) d.push_back(*dist);
+  if (auto dist = estimate(std::type_identity<PiecewiseLin>{}, v)) d.push_back(*dist);
   if (auto dist = estimate(std::type_identity<Uniform>{}, v)) d.push_back(*dist);
   if (auto dist = estimate(std::type_identity<Binary>{}, v)) d.push_back(*dist);
   return d;
@@ -339,7 +391,7 @@ inline vec<Distribution> estimate_all(std::span<const double> v) {
 inline double ks_d(std::span<const double> v, const Distribution& dist) {
   const double n  = v.size();
   double       y1 = 0.0;
-  for (size_t i = 0; i < v.size(); ++i) {
+  for (std::size_t i = 0; i < v.size(); ++i) {
     const double F     = cdf(dist, v[i]);
     const double Fn_lo = i / n;
     const double Fn_hi = (i + 1) / n;
@@ -348,32 +400,20 @@ inline double ks_d(std::span<const double> v, const Distribution& dist) {
   return y1;
 }
 
-inline double ks_p(size_t n, double d) {
-  const double t     = std::sqrt(n) * d;
-  double       s     = 0.0;
-  const bool   small = t < 1.0;
-  for (int j = 1; j <= k::KsTerm; ++j)
-    s += small ? std::exp(-(2 * j - 1.0) * (2 * j - 1.0) * k::pi * k::pi / (8.0 * t * t))
-               : (j % 2 ? 1.0 : -1.0) * std::exp(-2.0 * j * j * t * t);
-  return small ? 1.0 - std::sqrt(k::tau) / t * s : 2.0 * s;
-}
-
-inline double fidelity_kolmogorov_smirnov(const Distribution& dist, std::span<const double> v) {
-  return ks_p(v.size(), ks_d(v, dist));
-}
-
-enum class Fidelity : int { kolmogorov_smirnov, anderson_darling, schwarz };
-
-inline double fidelity_anderson_darling(const Distribution& dist, std::span<const double> v) {
-  const size_t n     = v.size();
-  double       total = 0.0;
-  for (size_t i = 0; i < n; ++i) {
-    const double low  = cdf(dist, v[i]);
-    const double high = cdf(dist, v[n - 1 - i]);
-    total += (2.0 * i + 1.0) * (std::log(low) + std::log1p(-high));
+inline double ks_p(std::size_t n, double d) {
+  const double t = std::sqrt(n) * d;
+  if (!(t > 0.0)) return 1.0;
+  double     s     = 0.0;
+  const bool small = t < 1.0;
+  for (int j = 1;; ++j) {
+    const double term = small
+                        ? std::exp(-(2 * j - 1.0) * (2 * j - 1.0) * k::pi * k::pi / (8.0 * t * t))
+                        : (j % 2 ? 1.0 : -1.0) * std::exp(-2.0 * j * j * t * t);
+    const double next = s + term;
+    if (next == s) break;
+    s = next;
   }
-  const double a_squared = -static_cast<double>(n) - total / n;
-  return -a_squared;
+  return small ? 1.0 - std::sqrt(k::tau) / t * s : 2.0 * s;
 }
 
 inline double log_density(const Normal& dist, double x) {
@@ -433,7 +473,7 @@ inline double log_density(const Binary& dist, double x) {
   return -k::INF<>;
 }
 
-inline double log_density(const PiecewiseLinear& dist, double x) {
+inline double log_density(const PiecewiseLin& dist, double x) {
   const auto hi = std::ranges::upper_bound(dist.pt, x, {}, &k::pt<>::x);
   if (hi == dist.pt.begin() || hi == dist.pt.end()) return -k::INF<>;
   const k::pt<>& a = *std::prev(hi);
@@ -441,7 +481,7 @@ inline double log_density(const PiecewiseLinear& dist, double x) {
   return std::log((b.y - a.y) / (b.x - a.x));
 }
 
-template <size_t I = 0>
+template <std::size_t I = 0>
 double log_density(const Distribution& dist, double x) {
   if constexpr (I + 1 < std::variant_size_v<Distribution>) {
     if (dist.index() != I) return log_density<I + 1>(dist, x);
@@ -450,26 +490,44 @@ double log_density(const Distribution& dist, double x) {
 }
 
 // clang-format off
-inline size_t dimension(const Normal&)            { return 2; }
-inline size_t dimension(const Lognormal&)         { return 2; }
-inline size_t dimension(const Gamma&)             { return 2; }
-inline size_t dimension(const Weibull&)           { return 2; }
-inline size_t dimension(const Exponential&)       { return 1; }
-inline size_t dimension(const ChiSquared&)        { return 1; }
-inline size_t dimension(const ExtremeValue&)      { return 2; }
-inline size_t dimension(const Cauchy&)            { return 2; }
-inline size_t dimension(const StudentT&)          { return 3; }
-inline size_t dimension(const Uniform&)           { return 2; }
-inline size_t dimension(const Binary&)            { return 3; }
-inline size_t dimension(const PiecewiseLinear& d) { return 2 * d.pt.size(); }
+inline std::size_t dimension(const Normal&)         { return 2; }
+inline std::size_t dimension(const Lognormal&)      { return 2; }
+inline std::size_t dimension(const Gamma&)          { return 2; }
+inline std::size_t dimension(const Weibull&)        { return 2; }
+inline std::size_t dimension(const Exponential&)    { return 1; }
+inline std::size_t dimension(const ChiSquared&)     { return 1; }
+inline std::size_t dimension(const ExtremeValue&)   { return 2; }
+inline std::size_t dimension(const Cauchy&)         { return 2; }
+inline std::size_t dimension(const StudentT&)       { return 3; }
+inline std::size_t dimension(const Uniform&)        { return 2; }
+inline std::size_t dimension(const Binary&)         { return 3; }
+inline std::size_t dimension(const PiecewiseLin& d) { return 2 * d.pt.size(); }
 // clang-format on
 
-template <size_t I = 0>
-size_t dimension(const Distribution& dist) {
+template <std::size_t I = 0>
+std::size_t dimension(const Distribution& dist) {
   if constexpr (I + 1 < std::variant_size_v<Distribution>) {
     if (dist.index() != I) return dimension<I + 1>(dist);
   }
   return dimension(std::get<I>(dist));
+}
+
+enum class Fidelity : int { kolmogorov_smirnov, anderson_darling, schwarz };
+
+inline double fidelity_kolmogorov_smirnov(const Distribution& dist, std::span<const double> v) {
+  return ks_p(v.size(), ks_d(v, dist));
+}
+
+inline double fidelity_anderson_darling(const Distribution& dist, std::span<const double> v) {
+  const std::size_t n     = v.size();
+  double            total = 0.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    const double low  = cdf(dist, v[i]);
+    const double high = cdf(dist, v[n - 1 - i]);
+    total += (2.0 * i + 1.0) * (std::log(low) + std::log1p(-high));
+  }
+  const double a_squared = -static_cast<double>(n) - total / n;
+  return -a_squared;
 }
 
 inline double fidelity_schwarz(const Distribution& dist, std::span<const double> v) {
@@ -491,9 +549,11 @@ inline double fidelity(const Distribution& dist, std::span<const double> v, Fide
 
 inline vec<>
 fidelity_all(const vec<Distribution>& family, std::span<const double> v, Fidelity fidelity) {
-  vec<> family_fidelity;
+  vec family_fidelity;
   for (const Distribution& each : family)
     family_fidelity.push_back(dist::fidelity(each, v, fidelity));
   return family_fidelity;
 }
+}
+
 }
