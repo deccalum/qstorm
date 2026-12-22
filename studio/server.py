@@ -43,8 +43,8 @@ class Player:
         engine(*argument)
         self.send_mixer()
     def send_mixer(self) -> None:
-        engine("master", self.master)
-        for c, step in enumerate(self.channel): engine("volume", c, step)
+        engine("master", f"{self.master / 499.0:.6f}")
+        for c, step in enumerate(self.channel): engine("volume", c, f"{step / 499.0:.6f}")
         engine("mono", int(self.mono))
     def mixer(self, master: int, channel: list[int], mono: bool) -> None:
         self.master = master
@@ -76,10 +76,8 @@ class Handler(SimpleHTTPRequestHandler):
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         route, _, verb = self.path.removeprefix("/").partition("/")
-        if route == "cli":
-            self.send_bytes(engine(verb, *body))
-        if route == "setting":
-            self.send_bytes(json.dumps(setting(body["table"])).encode())
+        if route == "cli": self.send_bytes(engine(verb, *body))
+        if route == "setting": self.send_bytes(json.dumps(setting(body["table"])).encode())
         if route == "play":
             PLAYER.play(verb, *body)
             self.send_bytes(b"")
@@ -94,7 +92,6 @@ class Handler(SimpleHTTPRequestHandler):
         if route == "stop":
             PLAYER.stop()
             self.send_bytes(b"")
-
 def run(name: str) -> None:
     global ENGINE
     ENGINE = "\0" + name

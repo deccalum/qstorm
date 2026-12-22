@@ -109,11 +109,10 @@ class Playback:
     def play_target(self) -> str:
         scene = self.studio.scene
         assert scene is not None
-        if self.instrument == "synth":
-            return f"synth ({self.studio.synth_shape})"
+        if self.instrument == "synth": return f"synth ({self.studio.synth_shape})"
         if scene.atomization is not None and scene.component is not None:
             instrument = "" if self.instrument is None else f" {self.instrument}"
-            return f"component {int(scene.atomization.index[scene.component])}{instrument}"
+            return f"atom {int(scene.atomization.index[scene.component])}{instrument}"
         if scene.window is not None: return f"window {scene.window + 1}"
         return "source"
     def transport(self) -> None:
