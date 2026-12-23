@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <map>
 #include <meta>
 #include <mutex>
@@ -538,6 +539,8 @@ void migrate_schema() {
 template <typename... T>
 void migrate() {
   const vec<std::string> claimed{std::string(qr::table_name_of<T>())...};
+  migrate_table<col_set>(claimed);
+  db->create<col_set>();
   (migrate_table<T>(claimed), ...);
   const vec<std::string> stored = db->run_rows<std::string>(qr::compile_select_stored_tables());
   for (const std::string& name : stored) {
@@ -557,6 +560,67 @@ void migrate() {
 
 void connect() { db.emplace(env::require(env::var::db_url)); }
 
+template <typename Y>
+bool valid_signal_cache(const std::string& path) {
+  std::error_code ec;
+  const std::uintmax_t size = std::filesystem::file_size(path, ec);
+  if (ec || size == 0) return false;
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return false;
+
+  using Header = typename Signal<Y>::Header;
+  std::uintmax_t at = 0;
+  while (at < size) {
+    if (size - at < sizeof(Header)) return false;
+    Header                              hdr{};
+    std::array<char, sizeof(Header)>    raw{};
+    in.seekg(at);
+    in.read(raw.data(), sizeof(Header));
+    if (!in) return false;
+    std::memcpy(&hdr, raw.data(), sizeof(Header));
+    if (hdr.pad != 0 || hdr.nc == 0) return false;
+    const std::uintmax_t body = size - at - sizeof(Header);
+    const std::uintmax_t max_cell = body / sizeof(Y);
+    if (hdr.qx.n > max_cell / hdr.nc) return false;
+    at += sizeof(Header) + hdr.qx.n * hdr.nc * sizeof(Y);
+  }
+  return at == size;
+}
+
+void refresh_stale_decoded() {
+  const std::string cache_dir = env::require(env::var::cache_dir);
+  for (const decoded& row : db->select<decoded>()) {
+    const std::string sample_path   = cache_dir + "/" + row.sample.data.file;
+    const std::string log_path      = cache_dir + "/" + row.log_mono.data.file;
+    const std::string lin_path      = cache_dir + "/" + row.linear_mono.data.file;
+    const std::string waveform_path = cache_dir + "/" + row.waveform.file;
+
+    const bool bad_sample   = !valid_signal_cache<double>(sample_path);
+    const bool bad_log      = !valid_signal_cache<double>(log_path);
+    const bool bad_lin      = !valid_signal_cache<double>(lin_path);
+    const bool bad_waveform = !valid_signal_cache<float>(waveform_path);
+    if (!bad_sample && !bad_log && !bad_lin && !bad_waveform) continue;
+
+    const source src = find<source>(row.source_id);
+    if (bad_sample) {
+      std::generator<Signal<>> chunk = io::sample_chunk(*src.audio, src.bit_depth);
+      io::write_cache<Signal<>>(sample_path, chunk);
+    }
+    if (bad_log) {
+      std::generator<Signal<>> chunk = io::log_mono_chunk(*src.audio, src.bit_depth);
+      io::write_cache<Signal<>>(log_path, chunk);
+    }
+    if (bad_lin) {
+      std::generator<Signal<>> chunk = io::lin_mono_chunk(*src.audio, src.bit_depth);
+      io::write_cache<Signal<>>(lin_path, chunk);
+    }
+    if (bad_waveform) {
+      std::generator<vec<Level>> chunk = io::level_chunk(*src.audio, src.bit_depth);
+      io::write_cache<vec<Level>>(waveform_path, chunk);
+    }
+  }
+}
+
 void create() {
   connect();
   db->transaction([] {
@@ -564,6 +628,7 @@ void create() {
             grouping, atom_pair, atom_group, atom_adsr, adsr_stage, atom_band, atom_filter, link,
             atom_link, col_set>();
     remove_unreferenced_blob();
+    refresh_stale_decoded();
     if (db->select<dna>().empty()) db->insert(dna{0, "default", qstorm::atom::thunder::Factor{}});
     if (db->select<ard>().empty()) {
       const std::string name = "default";

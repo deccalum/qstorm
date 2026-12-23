@@ -627,10 +627,10 @@ def render_stage_table(container: Any, adsr_id: int | None, stages: list[Record]
     key = "" if adsr_id is None else f"{adsr_id}:{len(stages)}"
     if container.getAttribute("data-adsr-key") == key and key != "":
         prev = container.querySelector(".stage-grid.active")
-        if prev is not None: prev.classList.remove("active")
+        if prev: prev.classList.remove("active")
         if stage_index is not None:
             row = container.querySelector(f'[data-stage="{stage_index}"]')
-            if row is not None:
+            if row:
                 row.classList.add("active")
                 row.scrollIntoView(to_js({"block": "nearest"}, dict_converter=js.Object.fromEntries))
         return

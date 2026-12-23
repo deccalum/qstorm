@@ -34,7 +34,6 @@
 namespace qstorm::cli {
 using TF      = algorithm::TimeFrequency;
 using Shape3D = algorithm::Shape3D;
-using mtrx    = matrix::Matrix;
 
 // ********************************************************
 // *** [ LIBRARY ] ****************************************
@@ -290,20 +289,19 @@ void play_batch_pos(std::int64_t atom_id, const char*, double pos) {
 void play_batch(std::int64_t atom_id, const char* shape) { play_batch_pos(atom_id, shape, 0.0); }
 
 static void play_masked(std::int64_t atom_id, const char* atom_list) {
-  const table::atomization a     = table::find<table::atomization>(atom_id);
-  const table::window      w     = table::find<table::window>(a.extraction, a.index, a.revision);
-  const table::transform  tf_row = table::find<table::transform>(a.extraction, a.index, a.revision);
-  const vec<table::atom>  atom   = table::select<table::atom>(atom_id);
+  const table::atomization a    = table::find<table::atomization>(atom_id);
+  const table::window      w    = table::find<table::window>(a.extraction, a.index, a.revision);
+  const table::transform tf_row = table::find<table::transform>(a.extraction, a.index, a.revision);
+  const vec<table::atom> atom   = table::select<table::atom>(atom_id);
   const auto [spectrum, activation] = table::split_spectrum_activation(atom);
 
-  const TF&    tf       = *tf_row.data;
-  const mtrx   V        = matrix::power_matrix(tf);
-  const vvec   restruct = matrix::reconstruct_power(spectrum, activation);
-  const bool   residual = atom_list == nullptr;
-  vec<vvec<>>  mask;
-  if (residual) {
-    mask.push_back(matrix::residual_mask(restruct, V));
-  } else {
+  const TF&            tf       = *tf_row.data;
+  const matrix::Matrix V        = matrix::power_matrix(tf);
+  const vvec           restruct = matrix::reconstruct_power(spectrum, activation);
+  const bool           residual = atom_list == nullptr;
+  vec<vvec<>>          mask;
+  if (residual) { mask.push_back(matrix::residual_mask(restruct, V)); }
+  else {
     vec<std::size_t> member;
     for (std::int64_t each : table::comma_number(atom_list))
       member.push_back(std::ranges::find(atom, each, &table::atom::index) - atom.begin());
@@ -368,7 +366,7 @@ static void render_spectrum(const TF& tf) {
 
   const std::size_t nx    = sp.nx();
   const std::size_t nz    = sp.nz();
-  const double      y0_db = db{sp.y0(), db::pow}[db::log];
+  const double      y0_db = sp.y0();
   vec<float>        level;
   level.reserve(nx * nz);
   for (std::size_t t = 0; t < nx; ++t) {
@@ -430,9 +428,9 @@ void render_waveform(std::int64_t source_id, double x0, double x1, std::int64_t 
   const Level          view    = io::view_wave(level, view_x0, view_x1, col, 2);
   const double         dx      = sample.x_axis().step();
   const std::size_t    nx      = sample[ms{view_x0}, ms{view_x1}].size();
-  const double         f_p_C   = algorithm::ratio<double>(nx, col);
+  const double         f_p_col = algorithm::ratio<double>(nx, col);
 
-  const std::array<double, 5> header{src_x0, src_x1, dx, sample.y0(), f_p_C};
+  const std::array<double, 5> header{src_x0, src_x1, dx, sample.y0(), f_p_col};
   vec                         lane_x;
   for (double x : view.x_axis()) lane_x.push_back(x);
 

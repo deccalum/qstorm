@@ -28,7 +28,7 @@ def watch_engine() -> None:
     os._exit(0)
 def setting(table: str) -> list[dict]:
     with psycopg2.connect(os.environ["DATABASE_URL"]) as connection, connection.cursor() as cursor:
-        cursor.execute('SELECT "column", code, token FROM column_setting WHERE "table" = %s', (table,))
+        cursor.execute('SELECT "column", code, token FROM col_set WHERE "table" = %s', (table,))
         rows = cursor.fetchall()
     found = []
     for column, code, token in rows: found.append({"column": column, "code": code, "token": token})

@@ -198,6 +198,14 @@ struct Axis {
     return std::get<Band<T>>(variant).width(k);
   }
 
+  bool is_octave() const {
+    if (std::holds_alternative<LogAxis>(variant) || std::holds_alternative<Octave<T>>(variant))
+      return true;
+    if (const auto* b = std::get_if<Band<T>>(&variant))
+      return std::holds_alternative<LogAxis>(b->axis) || std::holds_alternative<Octave<T>>(b->axis);
+    return false;
+  }
+
   Axis octave() const {
     if (const auto* q = std::get_if<Qtz>(&variant)) return {Octave<T>{*q}};
     if (const auto* oh = std::get_if<OctaveHz<T>>(&variant)) {
@@ -282,7 +290,7 @@ struct Dim2 {
     std::size_t       k0 = 0;
     while (k0 < n && z(k0) < z0) ++k0;
     std::size_t k1 = k0;
-    while (k1 < n && z(k1) <= z1) ++k1;
+    while (k1 < n && z(k1) < z1) ++k1;
     const std::size_t len = k1 > k0 ? k1 - k0 : 0;
 
     Store sub{};
@@ -407,8 +415,34 @@ struct Dim3 {
     std::size_t       k0 = 0;
     while (k0 < n && z_axis.coord(k0) < lo) ++k0;
     std::size_t k1 = k0;
-    while (k1 < n && z_axis.coord(k1) <= hi) ++k1;
+    while (k1 < n && z_axis.coord(k1) < hi) ++k1;
     return {x_axis, z_axis.band(k0, k1), variant, y0, x0, x1, z0 + k0, z0 + k1, hold};
+  }
+
+  Dim2<T> mean() const {
+    const std::size_t       n_x = nx();
+    const std::size_t       n_z = nz();
+    std::shared_ptr<vec<T>> buf = std::make_shared<vec<T>>(n_z, T{0});
+    if (n_x > 0) {
+      for (std::size_t t = 0; t < n_x; ++t) {
+        const Dim2<T> frame = xz0(t);
+        for (std::size_t k = 0; k < n_z; ++k) (*buf)[k] += frame.power(k);
+      }
+      const T inv = T{1} / n_x;
+      for (std::size_t k = 0; k < n_z; ++k) (*buf)[k] *= inv;
+    }
+    return {z_axis, typename Dim2<T>::Power{*buf}, y0, buf};
+  }
+
+  Dim2<T> peak_hold() const {
+    const std::size_t       n_x = nx();
+    const std::size_t       n_z = nz();
+    std::shared_ptr<vec<T>> buf = std::make_shared<vec<T>>(n_z, T{0});
+    for (std::size_t t = 0; t < n_x; ++t) {
+      const Dim2<T> frame = xz0(t);
+      for (std::size_t k = 0; k < n_z; ++k) (*buf)[k] = std::max((*buf)[k], frame.power(k));
+    }
+    return {z_axis, typename Dim2<T>::Power{*buf}, y0, buf};
   }
 
   Dim3<T, 0> span(std::size_t x0_, std::size_t x1_) const {
@@ -417,9 +451,11 @@ struct Dim3 {
   }
 
   static Dim3<T, 0> from_power(const Qtz& qx, const Qtz& qz, vec<T> pow, T floor) {
-    std::shared_ptr<vec<T>> buf    = std::make_shared<vec<T>>(std::move(pow));
-    axis::Axis<T>           y      = axis::OctaveHz<T>{qz, false};
-    const Power3D           dimpow = {*buf, qz.n};
+    std::shared_ptr<vec<T>> buf = std::make_shared<vec<T>>(std::move(pow));
+    axis::Axis<T>           y{
+      axis::OctaveHz<T>{qz, false}
+    };
+    const Power3D dimpow = {*buf, qz.n};
     return {qx, y, dimpow, floor, 0, qx.n, 0, qz.n, buf};
   }
 
@@ -436,26 +472,37 @@ struct Dim3 {
 namespace field {
 struct Power {
   template <typename T>
-  static T field(const dim::Dim2<T>& d) {
+  static db field(const dim::Dim2<T>& d) {
     T t{};
     for (std::size_t i = 0; i < d.nz(); ++i) t += d.power(i);
-    return t;
+    return db{t, db::pow};
+  }
+};
+
+struct PowerDb {
+  template <typename T>
+  static T field(const dim::Dim2<T>& d) {
+    const T p   = Power::field(d)[db::pow];
+    const T val = db{std::max(p, d.y0), db::pow}[db::log];
+    return val;
   }
 };
 
 struct Peak {
   template <typename T>
-  static k::pt<T, T> field(const dim::Dim2<T>& d) {
-    T top_z{};
-    T top_d = T{-1};
+  static k::pt<T, db> field(const dim::Dim2<T>& d) {
+    T    top_z{};
+    T    top_d{};
+    bool has = false;
     for (std::size_t i = 0; i < d.nz(); ++i) {
       const T p = d.density(i);
-      if (p > top_d) {
+      if (!has || p > top_d) {
         top_d = p;
         top_z = d.z(i);
+        has   = true;
       }
     }
-    return {top_z, top_d};
+    return {top_z, db(top_d, db::pow)};
   }
 };
 
@@ -511,31 +558,36 @@ struct Flatness {
 struct Tilt {
   template <typename T>
   static T field(const dim::Dim2<T>& d) {
-    T n{};
-    T sx{};
-    T sy{};
-    T sxx{};
-    T sxy{};
+    const axis::Axis<T> oct = d.z_axis.octave();
+    T                   sw{};
+    T                   sx{};
+    T                   sy{};
+    T                   sxx{};
+    T                   sxy{};
     for (std::size_t i = 0; i < d.nz(); ++i) {
       const T p = d.power(i);
-      if (p <= d.y0) continue;
-      const T x = d.z(i);
+      if (!(p > d.y0)) continue;
+      const T w = oct.width(i);
+      const T x = oct.coord(i);
       const T y = T{10} * std::log10(d.density(i));
-      n += T{1};
-      sx += x;
-      sy += y;
-      sxx += x * x;
-      sxy += x * y;
+      sw += w;
+      sx += w * x;
+      sy += w * y;
+      sxx += w * x * x;
+      sxy += w * x * y;
     }
-    const T denom = n * sxx - sx * sx;
-    return denom != T{0} ? (n * sxy - sx * sy) / denom : T{0};
+    const T denom = sw * sxx - sx * sx;
+    if (denom == T{0}) return T{0};
+    const T slope  = (sw * sxy - sx * sy) / denom;
+    const T oct_db = k::oct;
+    return d.z_axis.is_octave() ? slope - oct_db : slope;
   }
 };
 
 struct Rolloff {
   template <typename T>
   static T field(const dim::Dim2<T>& d, T fraction) {
-    const T target = fraction * Power::field(d);
+    const T target = fraction * Power::field(d)[db::pow];
     T       total{};
     for (std::size_t i = 0; i < d.nz(); ++i) {
       total += d.power(i);
@@ -547,9 +599,9 @@ struct Rolloff {
 
 struct Level {
   template <typename T>
-  static opt<T> field(const dim::Dim2<T>& d) {
-    vec<double> lvl;
-    vec<double> wht;
+  static opt<db> field(const dim::Dim2<T>& d) {
+    vec lvl;
+    vec wht;
     lvl.reserve(d.nz());
     wht.reserve(d.nz());
     for (std::size_t i = 0; i < d.nz(); ++i) {
@@ -558,23 +610,24 @@ struct Level {
       lvl.push_back(T{10} * std::log10(d.density(i)));
       wht.push_back(d.dz(i));
     }
-    const opt<double> thr = otsus_method(lvl, wht, k::Lin);
+    const opt thr = otsus_method(lvl, wht, k::Lin);
     if (!thr) return std::nullopt;
-    return opt<T>{*thr};
+    return opt<db>{db(*thr, db::log)};
   }
 };
 
 struct Edge {
   template <typename T>
-  static k::pt<T, T> field(const dim::Dim2<T>& d, T db) {
-    T    lo{};
-    T    hi{};
-    bool has = false;
+  static k::pt<T, T> field(const dim::Dim2<T>& d, db level) {
+    const T threshold = level[db::log];
+    T       lo{};
+    T       hi{};
+    bool    has = false;
     for (std::size_t i = 0; i < d.nz(); ++i) {
       const T p = d.power(i);
       if (!(p > d.y0)) continue;
       const T lvl = T{10} * std::log10(d.density(i));
-      if (lvl >= db) {
+      if (lvl >= threshold) {
         const T z = d.z(i);
         if (!has) {
           lo  = z;
@@ -584,6 +637,68 @@ struct Edge {
       }
     }
     return {lo, hi};
+  }
+};
+
+struct Support {
+  template <typename T>
+  static opt<k::pt<T, T>> field(const dim::Dim2<T>& d) {
+    T    lo{};
+    T    hi{};
+    bool any = false;
+    for (std::size_t i = 0; i < d.nz(); ++i) {
+      if (!(d.power(i) > d.y0)) continue;
+      if (!any) {
+        lo  = d.z(i) - T{0.5} * d.dz(i);
+        any = true;
+      }
+      hi = d.z(i) + T{0.5} * d.dz(i);
+    }
+    if (!any) return std::nullopt;
+    return k::pt<T, T>{lo, hi};
+  }
+};
+
+struct OctaveDensity {
+  template <typename T>
+  static std::pair<Qtz, vec<>> field(const dim::Dim2<T>& d, double rho = k::semioct) {
+    const std::size_t n = d.nz();
+    if (n == 0) return {Qtz(0, rho, 0.0), {}};
+    if (const auto* oh = std::get_if<axis::OctaveHz<T>>(&d.z_axis.variant)) {
+      if (!oh->shelf && oh->qz.rho == rho) {
+        vec<double> density(n);
+        for (std::size_t k = 0; k < n; ++k) density[k] = d.power(k) * rho;
+        return {oh->qz, std::move(density)};
+      }
+    }
+
+    if (const auto* la = std::get_if<axis::LogAxis>(&d.z_axis.variant)) {
+      if (la->qz.rho == rho) {
+        vec<double> density(n);
+        for (std::size_t k = 0; k < n; ++k) density[k] = d.power(k) * rho;
+        return {la->qz, std::move(density)};
+      }
+    }
+
+    const bool        is_oct = d.z_axis.is_octave();
+    const double      o0 = is_oct ? d.z(0)
+                                  : std::log2(std::max(d.z(0) - T{0.5} * d.dz(0), T{0.5} * d.z(0)));
+    const double      o1 = is_oct ? d.z(n - 1) + d.dz(n - 1)
+                                  : std::log2(d.z(n - 1) + T{0.5} * d.dz(n - 1));
+    const std::size_t n_o = std::ceil(std::max(0.0, (o1 - o0) * rho));
+    const Qtz         oct{std::max<std::size_t>(1, n_o), rho, o0};
+    vec               density(oct.n, 0.0);
+
+    for (std::size_t k = 0; k < n; ++k) {
+      const double a0  = is_oct ? d.z(k)
+                                : std::log2(std::max(d.z(k) - T{0.5} * d.dz(k), T{0.5} * d.z(k)));
+      const double a1  = is_oct ? d.z(k) + d.dz(k) : std::log2(d.z(k) + T{0.5} * d.dz(k));
+      const double w   = a1 - a0;
+      const double lvl = w > 0.0 ? d.power(k) / w : 0.0;
+      axis::Octave<double>::spread(a0, a1, lvl, oct, density);
+    }
+
+    return {oct, std::move(density)};
   }
 };
 
@@ -636,22 +751,27 @@ struct SpectralShape<spectral::dim::Dim2<T>> {
   std::size_t nz() const { return d.nz(); }
   T           z(std::size_t k) const { return d.z(k); }
   T           dz(std::size_t k) const { return d.dz(k); }
-  T           y0() const { return d.y0; }
+  db          y0() const { return db{d.y0, db::pow}; }
   T           bin_power(std::size_t k) const { return d.power(k); }
   T           bin_density(std::size_t k) const { return d.density(k); }
 
   SpectralShape<spectral::dim::Dim2<T>> octave() const { return {d.octave()}; }
   SpectralShape<spectral::dim::Dim2<T>> band(T z0, T z1) const { return {d.band(z0, z1)}; }
 
-  T           power() const { return spectral::field::Power::field(d); }
-  k::pt<T, T> peak() const { return spectral::field::Peak::field(d); }
-  T           centroid() const { return spectral::field::Centroid::field(d); }
-  T           spread() const { return spectral::field::Spread::field(d); }
-  T           flatness() const { return spectral::field::Flatness::field(d); }
-  T           tilt() const { return spectral::field::Tilt::field(d); }
-  T           rolloff(T fraction) const { return spectral::field::Rolloff::field(d, fraction); }
-  opt<T>      level() const { return spectral::field::Level::field(d); }
-  k::pt<T, T> edge(T level_db) const { return spectral::field::Edge::field(d, level_db); }
+  db           power() const { return spectral::field::Power::field(d); }
+  T            power_db() const { return spectral::field::PowerDb::field(d); }
+  k::pt<T, db> peak() const { return spectral::field::Peak::field(d); }
+  T            centroid() const { return spectral::field::Centroid::field(d); }
+  T            spread() const { return spectral::field::Spread::field(d); }
+  T            flatness() const { return spectral::field::Flatness::field(d); }
+  T            tilt() const { return spectral::field::Tilt::field(d); }
+  T            rolloff(T fraction) const { return spectral::field::Rolloff::field(d, fraction); }
+  opt<db>      level() const { return spectral::field::Level::field(d); }
+  k::pt<T, T>  edge(db level) const { return spectral::field::Edge::field(d, level); }
+  opt<k::pt<T, T>>            support() const { return spectral::field::Support::field(d); }
+  std::pair<Qtz, vec<double>> oct_density(double rho = k::semioct) const {
+    return spectral::field::OctaveDensity::field(d, rho);
+  }
   k::pt<T, T> distance(const SpectralShape<spectral::dim::Dim2<T>>& other) const {
     return spectral::field::Distance::field(d, other.d);
   }
@@ -671,15 +791,18 @@ struct SpectralShape<spectral::dim::Dim3<T, X1>> {
 
   std::size_t nx() const { return d.nx(); }
   std::size_t nz() const { return d.nz(); }
-  T           y0() const { return d.y0; }
+  db          y0() const { return db{d.y0, db::pow}; }
   const Qtz&  x_axis() const { return d.x_axis; }
 
   SpectralShape<Dim3<T, X1>> octave() const { return {d.octave()}; }
   SpectralShape<Dim3<T, X1>> band(T z0, T z1) const { return {d.band(z0, z1)}; }
   SpectralShape<Dim3<T, 0>>  span(std::size_t x0, std::size_t x1) const { return {d.span(x0, x1)}; }
   SpectralShape<Dim2<T>>     xz0(std::size_t x) const { return {d.xz0(x)}; }
+  SpectralShape<Dim2<T>>     mean() const { return {d.mean()}; }
+  SpectralShape<Dim2<T>>     peak_hold() const { return {d.peak_hold()}; }
 
   auto power() const { return lift(&spectral::field::Power::field<T>); }
+  auto power_db() const { return lift(&spectral::field::PowerDb::field<T>); }
   auto peak() const { return lift(&spectral::field::Peak::field<T>); }
   auto centroid() const { return lift(&spectral::field::Centroid::field<T>); }
   auto spread() const { return lift(&spectral::field::Spread::field<T>); }
@@ -687,7 +810,8 @@ struct SpectralShape<spectral::dim::Dim3<T, X1>> {
   auto tilt() const { return lift(&spectral::field::Tilt::field<T>); }
   auto rolloff(T fraction) const { return lift(&spectral::field::Rolloff::field<T>, fraction); }
   auto level() const { return lift(&spectral::field::Level::field<T>); }
-  auto edge(T level_db) const { return lift(&spectral::field::Edge::field<T>, level_db); }
+  auto edge(db level) const { return lift(&spectral::field::Edge::field<T>, level); }
+  auto support() const { return lift(&spectral::field::Support::field<T>); }
 
  private:
   template <typename R>
@@ -705,8 +829,8 @@ struct SpectralShape<spectral::dim::Dim3<T, X1>> {
     }
   }
 
-  template <typename R>
-  auto lift(R (*fn)(const Dim2<T>&, T), T arg) const {
+  template <typename R, typename Arg>
+  auto lift(R (*fn)(const Dim2<T>&, Arg), Arg arg) const {
     if constexpr (X1 > 0) {
       std::array<R, X1> serie{};
       const std::size_t nx = std::min(X1, d.nx());

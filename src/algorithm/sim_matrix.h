@@ -25,6 +25,7 @@ namespace qstorm::matrix {
 using namespace algorithm;
 
 inline constexpr std::size_t dot_lane   = 16;
+inline constexpr std::size_t tile_col   = 64;
 inline constexpr float       negligible = std::numeric_limits<float>::min();
 
 struct FlushSubnormal {
@@ -72,7 +73,7 @@ inline Matrix power_matrix(const TimeFrequency& tf) {
     const std::size_t nx = s->n_frame();
     const std::size_t nz = s->n_freq();
 
-    Matrix V{Qtz{nz, 1.0, 0.0}, s->common.front().qx, vec<float>(nz * nx)};
+    Matrix V{Qtz(nz, 1.0, 0.0), s->common.front().qx, vec<float>(nz * nx)};
 
     std::size_t r0 = 0;
     for (const Stft::Band& band : s->common) {
@@ -539,6 +540,171 @@ inline void cell_spectrum(std::size_t i0, std::size_t i1, const Matrix& PHt, con
   }
 }
 
+inline void
+update_activation_range(std::size_t t0, std::size_t t1, const Matrix& V, const Matrix& W,
+                        const Ard& ard, const vec<float>& lambda, Matrix& H, vec<>& tile_div) {
+  const FlushSubnormal flush;
+  const std::size_t    nz = V.row.n;
+  const std::size_t    nx = V.col.n;
+  const std::size_t    nk = W.col.n;
+
+  vec<float> h_tile(nk * tile_col);
+  vec<float> wtp(nk * tile_col);
+  vec<float> wtq(nk * tile_col);
+  float      wh[tile_col];
+  float      p[tile_col];
+  float      q[tile_col];
+
+  for (std::size_t tile = t0; tile < t1; ++tile) {
+    const std::size_t c0 = tile * tile_col;
+    const std::size_t w  = std::min(tile_col, nx - c0);
+
+    for (std::size_t k = 0; k < nk; ++k) {
+      const float* h_src = H.cell.data() + k * nx + c0;
+      float*       h_dst = h_tile.data() + k * w;
+      for (std::size_t c = 0; c < w; ++c) h_dst[c] = h_src[c];
+    }
+    std::fill(wtp.data(), wtp.data() + nk * w, 0.0f);
+    std::fill(wtq.data(), wtq.data() + nk * w, 0.0f);
+
+    double div_acc = 0.0;
+    for (std::size_t f = 0; f < nz; ++f) {
+      const float* w_row = W.cell.data() + f * nk;
+      for (std::size_t c = 0; c < w; ++c) wh[c] = 0.0f;
+      for (std::size_t k = 0; k < nk; ++k) {
+        const float wf = w_row[k];
+        if (wf == 0.0f) continue;
+        const float* hk = h_tile.data() + k * w;
+        for (std::size_t c = 0; c < w; ++c) wh[c] += wf * hk[c];
+      }
+
+      const float* v_row = V.cell.data() + f * nx + c0;
+      for (std::size_t c = 0; c < w; ++c) {
+        const float whc   = std::max(wh[c], negligible);
+        const float inv   = 1.0f / whc;
+        const float vc    = v_row[c];
+        const float ratio = vc * inv;
+        q[c]              = inv;
+        p[c]              = ratio * inv;
+        div_acc += ratio - std::log(ratio) - 1.0f;
+      }
+
+      for (std::size_t k = 0; k < nk; ++k) {
+        const float wf = w_row[k];
+        if (wf == 0.0f) continue;
+        float* pk = wtp.data() + k * w;
+        float* qk = wtq.data() + k * w;
+        for (std::size_t c = 0; c < w; ++c) {
+          pk[c] += wf * p[c];
+          qk[c] += wf * q[c];
+        }
+      }
+    }
+    tile_div[tile] = div_acc;
+
+    for (std::size_t k = 0; k < nk; ++k) {
+      const float  inv_lam = 1.0f / lambda[k];
+      const float* pk      = wtp.data() + k * w;
+      const float* qk      = wtq.data() + k * w;
+      float*       h_dst   = H.cell.data() + k * nx + c0;
+      for (std::size_t c = 0; c < w; ++c) {
+        const float hc = h_dst[c];
+        if (hc == 0.0f) continue;
+        const float penalty = ard.l1 ? inv_lam : hc * inv_lam;
+        const float updated = hc * std::sqrt(pk[c] / (qk[c] + penalty));
+        h_dst[c]            = updated < negligible ? 0.0f : updated;
+      }
+    }
+  }
+}
+
+inline void update_spectrum_range(std::size_t f0, std::size_t f1, const Matrix& V, const Matrix& H,
+                                  const Ard& ard, const vec<float>& lambda, Matrix& W) {
+  const FlushSubnormal flush;
+  const std::size_t    nx = V.col.n;
+  const std::size_t    nk = W.col.n;
+  const std::size_t    nf = f1 - f0;
+
+  vec<float> pht(nf * nk, 0.0f);
+  vec<float> qht(nf * nk, 0.0f);
+  vec<float> h_tile(nk * tile_col);
+  float      wh[tile_col];
+  float      p[tile_col];
+  float      q[tile_col];
+
+  for (std::size_t c0 = 0; c0 < nx; c0 += tile_col) {
+    const std::size_t w = std::min(tile_col, nx - c0);
+    for (std::size_t k = 0; k < nk; ++k) {
+      const float* h_src = H.cell.data() + k * nx + c0;
+      float*       h_dst = h_tile.data() + k * w;
+      for (std::size_t c = 0; c < w; ++c) h_dst[c] = h_src[c];
+    }
+
+    for (std::size_t f = f0; f < f1; ++f) {
+      const float* w_row = W.cell.data() + f * nk;
+      for (std::size_t c = 0; c < w; ++c) wh[c] = 0.0f;
+      for (std::size_t k = 0; k < nk; ++k) {
+        const float wf = w_row[k];
+        if (wf == 0.0f) continue;
+        const float* hk = h_tile.data() + k * w;
+        for (std::size_t c = 0; c < w; ++c) wh[c] += wf * hk[c];
+      }
+
+      const float* v_row = V.cell.data() + f * nx + c0;
+      for (std::size_t c = 0; c < w; ++c) {
+        const float whc = std::max(wh[c], negligible);
+        const float inv = 1.0f / whc;
+        q[c]            = inv;
+        p[c]            = v_row[c] * inv * inv;
+      }
+
+      float* p_dst = pht.data() + (f - f0) * nk;
+      float* q_dst = qht.data() + (f - f0) * nk;
+      for (std::size_t k = 0; k < nk; ++k) {
+        if (w_row[k] == 0.0f) continue;
+        const float* hk = h_tile.data() + k * w;
+        float        lp[dot_lane]{};
+        float        lq[dot_lane]{};
+        std::size_t  c = 0;
+
+        for (; c + dot_lane <= w; c += dot_lane)
+          for (std::size_t m = 0; m < dot_lane; ++m) {
+            lp[m] += p[c + m] * hk[c + m];
+            lq[m] += q[c + m] * hk[c + m];
+          }
+
+        float sp = 0.0f;
+        float sq = 0.0f;
+        for (std::size_t m = 0; m < dot_lane; ++m) {
+          sp += lp[m];
+          sq += lq[m];
+        }
+
+        for (; c < w; ++c) {
+          sp += p[c] * hk[c];
+          sq += q[c] * hk[c];
+        }
+
+        p_dst[k] += sp;
+        q_dst[k] += sq;
+      }
+    }
+  }
+
+  for (std::size_t f = f0; f < f1; ++f) {
+    float*       w_row = W.cell.data() + f * nk;
+    const float* p_src = pht.data() + (f - f0) * nk;
+    const float* q_src = qht.data() + (f - f0) * nk;
+    for (std::size_t k = 0; k < nk; ++k) {
+      const float wf = w_row[k];
+      if (wf == 0.0f) continue;
+      const float penalty = ard.l1 ? 1.0f / lambda[k] : wf / lambda[k];
+      const float updated = wf * std::sqrt(p_src[k] / (q_src[k] + penalty));
+      w_row[k]            = updated < negligible ? 0.0f : updated;
+    }
+  }
+}
+
 inline Relevance non_neg_matrix_factorization(const Matrix& V, Matrix& W, Matrix& H, const Ard& ard,
                                               std::span<const double> row_w, double eff_cells) {
   const std::size_t nz    = V.row.n;
@@ -559,46 +725,26 @@ inline Relevance non_neg_matrix_factorization(const Matrix& V, Matrix& W, Matrix
                               : k::hfpi * (ard.a - 1.0) * mean / comp;
   const double shape = ard.l1 ? l1_shape : l2_shape;
 
-  Matrix WH{V.row, V.col, vec<float>(plane)};
-  Matrix P = WH;
-  Matrix Q = WH;
-
-  Matrix WtP{W.col, V.col, vec<float>(nk * nx)};
-  Matrix WtQ = WtP;
-
-  Matrix PHt{V.row, H.row, vec<float>(nz * nk)};
-  Matrix QHt = PHt;
-
-  const std::size_t nkx = nk * nx;
-  const std::size_t nzk = nz * nk;
+  const std::size_t nzk    = nz * nk;
+  const std::size_t n_tile = (nx + tile_col - 1) / tile_col;
 
   vec<float> lambda(nk);
   vec<float> prev(nk);
   relevance_weight(W, H, ard, b, shape, lambda);
 
-  vec<> residual(nz);
-  vec<> removed_row(nzk);
-  vec<> trace;
-  int   iteration = 0;
+  vec tile_div(n_tile);
+  vec residual(nz);
+  vec removed_row(nzk);
+  vec trace;
+  int iteration = 0;
 
-  float change = ard.tol;
+  const double floor  = b / shape;
+  float        change = ard.tol;
   while (change >= ard.tol) {
     prev = lambda;
-
-    matmul(W, H, WH);
-    in_parallel(nz, plane, row_divergence, V, WH, residual);
-    trace.push_back(sum(residual));
-    in_parallel(plane, plane, cell_ratio, V, WH, P, Q);
-    matmul_row(W, P, WtP);
-    matmul_row(W, Q, WtQ);
-    in_parallel(nkx, nkx, cell_activation, WtP, WtQ, ard, lambda, H);
-
-    matmul(W, H, WH);
-    in_parallel(plane, plane, cell_ratio, V, WH, P, Q);
-    matmul_col(P, H, PHt);
-    matmul_col(Q, H, QHt);
-    in_parallel(nzk, nzk, cell_spectrum, PHt, QHt, ard, lambda, W);
-
+    in_parallel(n_tile, plane * nk, update_activation_range, V, W, ard, lambda, H, tile_div);
+    trace.push_back(sum(tile_div));
+    in_parallel(nz, plane * nk, update_spectrum_range, V, H, ard, lambda, W);
     relevance_weight(W, H, ard, b, shape, lambda);
     change = 0.0f;
     for (std::size_t k = 0; k < nk; ++k) {
@@ -607,12 +753,13 @@ inline Relevance non_neg_matrix_factorization(const Matrix& V, Matrix& W, Matrix
     }
     ++iteration;
   }
+
   in_parallel(nz, plane * nk, row_removal, V, W, H, residual, removed_row);
   const double divergence = sum(residual);
   trace.push_back(divergence);
 
-  vec<> removed(nk, 0.0);
-  vec<> share(nk, 0.0);
+  vec removed(nk, 0.0);
+  vec share(nk, 0.0);
   for (std::size_t k = 0; k < nk; ++k) {
     double spectrum = 0.0;
     for (std::size_t f = 0; f < nz; ++f) {
@@ -624,7 +771,6 @@ inline Relevance non_neg_matrix_factorization(const Matrix& V, Matrix& W, Matrix
     share[k] = spectrum * activation / tot;
   }
 
-  const double floor   = b / shape;
   const double penalty = edge * effective_penalty(eff_cells, eff_cells);
   vec<bool>    relevant(nk);
   for (std::size_t k = 0; k < nk; ++k) relevant[k] = 2.0 * removed[k] > penalty;

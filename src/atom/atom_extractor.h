@@ -1,6 +1,5 @@
 #pragma once
 
-#include <tuple>
 #include <variant>
 
 #include "algorithm/axis_quantizer.h"
@@ -58,7 +57,7 @@ std::pair<ADSR, k::pt<>> extract_moving_adsr(const Raw& level, const Raw& centro
 }
 
 namespace spectral {
-opt<Spectral> extract_spectrum(const algorithm::Shape2D& sp);
+Spectral extract_spectrum(const algorithm::Shape2D& sp);
 vec<BandAtom> extract_band(const algorithm::TimeFrequency& tf, double bands_per_octave = 3.0);
 }
 

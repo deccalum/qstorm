@@ -659,8 +659,8 @@ class Studio:
         k = self.component_idx()
         if k is None or self.report is None: return
         each = self.report.part[k]
-        if each["adsr_x0"] is None or each["spectral_low"] is None: return
-        scene.overlay = Overlay(real(each["adsr_x0"]), real(each["adsr_x1"]), real(each["spectral_low"]), real(each["spectral_high"]), f"k{k}", None)
+        if each["adsr_x0"] is None or each["spectral_lo"] is None: return
+        scene.overlay = Overlay(real(each["adsr_x0"]), real(each["adsr_x1"]), real(each["spectral_lo"]), real(each["spectral_hi"]), f"k{k}", None)
         assert scene.atomization is not None
         self.spawn(self.load_overlay_layer(scene.overlay, scene.atomization.id, k))
     async def load_overlay_layer(self, overlay: Overlay, atom_id: int, k: int) -> None:
@@ -731,7 +731,7 @@ class Studio:
     def choose_rail_window(self, event: Any) -> None:
         scene = self.scene
         band = event.target.closest("wave-window")
-        if scene is None or band is None: return
+        if scene is None or not band: return
         self.choose(None)
         self.choose(int(band.dataset.index))
         self.changed()

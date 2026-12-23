@@ -43,7 +43,7 @@ def paint(slider: Any) -> None:
     slider.style.setProperty("--b", f"{filled_to}%")
     readout = js.document.querySelector(f'output[for="{slider.id}"]')
     format_name = slider.dataset.format
-    if readout is None or format_name is None: return
+    if not readout or not format_name: return
     readout.textContent = FORMAT[format_name](value, slider)
 def commit(slider: Any, value: str) -> None:
     slider.value = value
@@ -64,9 +64,9 @@ def reset(event: Any) -> None:
     commit(slider, slider.defaultValue)
 def nudge(event: Any) -> None:
     fader = event.target.closest(".fader")
-    if fader is None: return
+    if not fader: return
     slider = fader.querySelector(RANGE)
-    if slider is None: return
+    if not slider: return
     event.preventDefault()
     v0 = float(slider.min)
     v1 = float(slider.max)

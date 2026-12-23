@@ -27,8 +27,8 @@ struct Spectral {
   k::pt<hz, db> peak;
   hz            center;
   double        spread;
-  hz            low;
-  hz            high;
+  hz            lo;
+  hz            hi;
   double        tilt;
   double        flatness;
   struct Band {

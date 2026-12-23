@@ -237,14 +237,14 @@ def detail(report: Component, k: int | None, atomization: Atomization, stft: Stf
     sub.textContent = f"λ / floor {real(each['lambda']) / floor:.1f} {set_label(report, k)}"
     solo.disabled = False
     js.document.getElementById("noise-voice").disabled = False
-    edge = [("lo", "spectral_low"), ("peak", "spectral_peak_x"), ("hi", "spectral_high")]
+    edge = [("lo", "spectral_lo"), ("peak", "spectral_peak_x"), ("hi", "spectral_hi")]
     detail_plot(w_canvas, spectrum_shape(stft, reals(each["spectrum"]), DETAIL_COLUMNS), [Mark(fraction_hz(stft, real(each[name])), label, label == "peak") for label, name in edge if each[name] is not None], palette)
     js.document.getElementById("detail-w-range").textContent = f"{hz(stft.z0)} – {hz(stft.z1)}"
     length = atomization.x1 - atomization.x0
     time = [("on", "adsr_x0"), ("pk", "adsr_peak"), ("st", "adsr_sustain"), ("end", "adsr_x1")]
     detail_plot(h_canvas, activation_shape(reals(each["activation"]), DETAIL_COLUMNS),[Mark((real(each[name]) - atomization.x0)/length, label, label == "pk") for label, name in time if each[name] is not None], palette)
     js.document.getElementById("detail-h-range").textContent = f"{atomization.x0:.0f} – {atomization.x1:.0f} ms"
-    spectral = [("peak", text(each["spectral_peak_x"], hz)), ("center", text(each["spectral_center"], hz)), ("spread", text(each["spectral_spread"], hz)), ("low", text(each["spectral_low"], hz)), ("high", text(each["spectral_high"], hz)), ("tilt", text(each["spectral_tilt"], lambda v: f"{v:.1f} dB/oct")), ("flatness", text(each["spectral_flatness"], signif))]
+    spectral = [("peak", text(each["spectral_peak_x"], hz)), ("center", text(each["spectral_center"], hz)), ("spread", text(each["spectral_spread"], hz)), ("low", text(each["spectral_lo"], hz)), ("high", text(each["spectral_hi"], hz)), ("tilt", text(each["spectral_tilt"], lambda v: f"{v:.1f} dB/oct")), ("flatness", text(each["spectral_flatness"], signif))]
     temporal = [("onset", text(each["adsr_x0"], ms)), ("peak", text(each["adsr_peak"], ms)), ("sustain", text(each["adsr_sustain"], ms)), ("end", text(each["adsr_x1"], ms)), ("end level", text(each["adsr_y1"], lambda v: f"{v:.1f} dB")), ("center", text(each["adsr_center"], ms))]
     relations = [("energy share", f"{real(each['adsr_energy'])*100:.1f} %"), ("ΔIS leave-one-out", "+" + signif(real(each["divergence"])))]
     event = report.event_set.get(k)

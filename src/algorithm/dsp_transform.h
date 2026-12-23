@@ -10,7 +10,6 @@
 #include <cstring>
 #include <memory>
 #include <numbers>
-#include <optional>
 #include <span>
 #include <utility>
 #include <variant>
@@ -553,48 +552,6 @@ inline vec<> stft_band_residual(const Stft& stft, std::span<const double> residu
   return mean;
 }
 
-inline double stft_band_level_variance(const Stft& stft) {
-  double total  = 0.0;
-  double square = 0.0;
-  for (const Stft::Band& band : stft.common) {
-    const std::size_t nx = band.qx.n;
-    const std::size_t nz = band.qz.n;
-    vec               mean(nz, 0.0);
-    for (std::size_t t = 0; t < nx; ++t)
-      for (std::size_t k = 0; k < nz; ++k) mean[k] += band.pow[t * nz + k] / nx;
-
-    const double infl = bin_inflation(periodic_hann(stft::fft_size(stft.sample, band.qz)));
-    for (double each : mean) {
-      total += each;
-      square += infl * each * each;
-    }
-  }
-  return k::DbPerLn * k::DbPerLn * square / (total * total);
-}
-
-inline opt<double> stft_window_edge(const Stft& stft) {
-  const std::size_t nx  = stft.n_frame();
-  double            hi  = 0.0;
-  bool              any = false;
-  for (std::size_t b = stft.common.size(); b-- > 0;) {
-    const Stft::Band& band = stft.common[b];
-    const std::size_t nz   = band.qz.n;
-    for (std::size_t k = nz; k-- > 0;) {
-      for (std::size_t t = 0; t < nx; ++t) {
-        if (band.pow[t * nz + k] > stft.y0) {
-          hi  = band.qz[k] + 0.5 * band.qz.step();
-          any = true;
-          break;
-        }
-      }
-      if (any) break;
-    }
-    if (any) break;
-  }
-  if (!any) return std::nullopt;
-  return hi;
-}
-
 inline std::pair<vec<>, vec<>> stft_table_axes(const Stft& stft) {
   const std::size_t nz = stft.n_freq();
   vec               z;
@@ -638,35 +595,21 @@ inline Shape3D stft_pow_shape(const Stft& stft) {
                                                          std::move(dz), std::move(pow), stft.y0)};
 }
 
-inline std::pair<Qtz, vec<double>>
-stft_oct_density(const Stft& stft, std::span<const double> spectrum) {
-  const vec<Qtz>    qz    = stft::band_bin_axis(stft.common);
-  const double      z_lo  = qz.front().lo();
-  const double      z_hi  = qz.back().hi();
-  const double      o0    = std::log2(z_lo);
-  const double      o1    = std::log2(z_hi);
-  const double      rho_z = k::semioct;
-  const std::size_t n_o   = std::ceil(std::max(0.0, (o1 - o0) * rho_z));
-  const Qtz         oct{std::max<std::size_t>(1, n_o), rho_z, o0};
-  vec               density(oct.n, 0.0);
-  std::size_t       idx = 0;
-
+inline double stft_band_level_variance(const Stft& stft) {
+  const Shape2D mean   = stft_pow_shape(stft).mean();
+  double        total  = 0.0;
+  double        square = 0.0;
+  std::size_t   offset = 0;
   for (const Stft::Band& band : stft.common) {
-    const double dz = band.qz.step();
+    const double infl = bin_inflation(periodic_hann(stft::fft_size(stft.sample, band.qz)));
     for (std::size_t k = 0; k < band.qz.n; ++k) {
-      const double c   = band.qz[k];
-      const double lo  = std::max(c - 0.5 * dz, 0.5 * c);
-      const double hi  = c + 0.5 * dz;
-      const double a0  = std::log2(lo);
-      const double a1  = std::log2(hi);
-      const double w   = a1 - a0;
-      const double lvl = w > 0.0 ? spectrum[idx] / w : 0.0;
-      spectral::axis::Octave<double>::spread(a0, a1, lvl, oct, density);
-      ++idx;
+      const double each = mean.bin_power(offset + k);
+      total += each;
+      square += infl * each * each;
     }
+    offset += band.qz.n;
   }
-
-  return {oct, std::move(density)};
+  return k::DbPerLn * k::DbPerLn * square / (total * total);
 }
 
 inline Stft stft_row_layer(const Stft& base, const vvec<>& row) {
@@ -1130,43 +1073,15 @@ inline vec<> meyer_band_residual(const Meyer& grid, std::span<const double> resi
 }
 
 inline double meyer_band_level_variance(const Meyer& grid) {
-  const SpectralShape sp{grid.audible()};
-  const std::size_t   nx = sp.nx();
-  const std::size_t   nz = sp.nz();
-  vec                 mean(nz, 0.0);
-  for (std::size_t t = 0; t < nx; ++t) {
-    const SpectralShape frame = sp.xz0(t);
-    for (std::size_t f = 0; f < nz; ++f) mean[f] += frame.bin_power(f) / nx;
-  }
-  double total  = 0.0;
-  double square = 0.0;
-  for (double each : mean) {
+  const SpectralShape mean   = SpectralShape{grid.audible()}.mean();
+  double              total  = 0.0;
+  double              square = 0.0;
+  for (std::size_t f = 0; f < mean.nz(); ++f) {
+    const double each = mean.bin_power(f);
     total += each;
     square += k::meyer_inf * each * each;
   }
   return k::DbPerLn * k::DbPerLn * square / (total * total);
-}
-
-inline opt<double> meyer_window_edge(const Meyer& grid) {
-  const SpectralShape sp{grid.audible()};
-  const std::size_t   nx  = sp.nx();
-  const std::size_t   nz  = sp.nz();
-  const double        y0  = sp.y0();
-  std::size_t         hi  = 0;
-  bool                any = false;
-  for (std::size_t t = 0; t < nx; ++t) {
-    const SpectralShape frame = sp.xz0(t);
-    for (std::size_t k = nz; k-- > hi;) {
-      if (frame.bin_power(k) > y0) {
-        hi  = k;
-        any = true;
-        break;
-      }
-    }
-  }
-  if (!any) return std::nullopt;
-  const SpectralShape frame = sp.xz0(0);
-  return frame.z(hi) + 0.5 * frame.dz(hi);
 }
 
 inline Shape2D meyer_shape(const Meyer& grid, std::span<const double> spectrum, double gain) {
@@ -1201,6 +1116,11 @@ inline Qtz sample_axis(const TimeFrequency& tf) {
   return std::get<Meyer>(tf).head.sample;
 }
 
+inline Qtz freq_axis(const TimeFrequency& tf) {
+  if (const Stft* s = std::get_if<Stft>(&tf)) return Qtz{s->n_freq(), 1.0, 0.0};
+  return std::get<Meyer>(tf).head.qz;
+}
+
 inline std::int32_t bit_depth(const TimeFrequency& tf) {
   if (const Stft* s = std::get_if<Stft>(&tf)) return s->bits;
   return std::get<Meyer>(tf).head.bits;
@@ -1214,11 +1134,6 @@ inline double noise_floor(const TimeFrequency& tf) {
 inline std::size_t n_freq(const TimeFrequency& tf) {
   if (const Stft* s = std::get_if<Stft>(&tf)) return s->n_freq();
   return std::get<Meyer>(tf).n_audible();
-}
-
-inline opt<double> window_edge(const TimeFrequency& tf) {
-  if (const Stft* s = std::get_if<Stft>(&tf)) return stft_window_edge(*s);
-  return meyer_window_edge(std::get<Meyer>(tf));
 }
 
 inline vec<> row_weight(const TimeFrequency& tf) {
@@ -1249,13 +1164,6 @@ inline Shape2D shape(const TimeFrequency& tf, std::span<const double> spectrum, 
 inline Shape3D power_shape(const TimeFrequency& tf) {
   if (const Stft* s = std::get_if<Stft>(&tf)) return stft_pow_shape(*s);
   return {std::get<Meyer>(tf).audible()};
-}
-
-inline std::pair<Qtz, vec<double>>
-oct_density(const TimeFrequency& tf, std::span<const double> spectrum) {
-  if (const Stft* s = std::get_if<Stft>(&tf)) return stft_oct_density(*s, spectrum);
-  const Meyer& m = std::get<Meyer>(tf);
-  return {m.head.qz, vec<double>(spectrum.begin(), spectrum.end())};
 }
 
 inline vec<Signal<>> mask_signal(const Signal<>& mono, const TimeFrequency& tf,
