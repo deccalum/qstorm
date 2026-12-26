@@ -7,7 +7,6 @@ import threading
 import webbrowser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-import psycopg2
 
 STUDIO = Path(__file__).resolve().parent
 ENGINE = ""
@@ -26,13 +25,6 @@ def engine(*word: object) -> bytes:
 def watch_engine() -> None:
     sys.stdin.buffer.read()
     os._exit(0)
-def setting(table: str) -> list[dict]:
-    with psycopg2.connect(os.environ["DATABASE_URL"]) as connection, connection.cursor() as cursor:
-        cursor.execute('SELECT "column", code, token FROM col_set WHERE "table" = %s', (table,))
-        rows = cursor.fetchall()
-    found = []
-    for column, code, token in rows: found.append({"column": column, "code": code, "token": token})
-    return found
 
 class Player:
     def __init__(self) -> None:
@@ -77,7 +69,6 @@ class Handler(SimpleHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         route, _, verb = self.path.removeprefix("/").partition("/")
         if route == "cli": self.send_bytes(engine(verb, *body))
-        if route == "setting": self.send_bytes(json.dumps(setting(body["table"])).encode())
         if route == "play":
             PLAYER.play(verb, *body)
             self.send_bytes(b"")

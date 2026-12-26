@@ -16,6 +16,7 @@
 
 #include "algorithm/axis_quantizer.h"
 #include "algorithm/axis_signal.h"
+#include "algorithm/dsp_transform.h"
 #include "synth/midi_control.h"
 
 namespace qstorm {
@@ -160,9 +161,15 @@ struct Original {
 };
 
 struct Probe {
-  double   hz;
-  int      ch;
-  Original org;
+  std::int64_t     id;
+  std::string      domain;
+  std::string      origin;
+  opt<std::string> uploader;
+  opt<std::string> title;
+  std::string      url;
+  double           hz;
+  int              channels;
+  Original         original;
 };
 
 ms                   monotonic();
@@ -285,6 +292,11 @@ exp<Probe, int>                probe(const std::filesystem::path& file);
 exp<Pcm, int> transcode(const std::filesystem::path& file, const Probe& probed, int bit_depth);
 bool          audio(const std::filesystem::path& file);
 std::size_t   available_memory();
+
+void write_spectrum(const algorithm::TimeFrequency& tf);
+void write_waveform(const vec<Level>& level, double x0, double x1, std::size_t col);
+void write_atom_list(const Qtz& qx, double floor, int bits, std::size_t col,
+                     std::span<const std::array<double, 4>> key, const vvec<>& activation);
 
 inline std::string path(std::int64_t id, std::string_view ext) {
   return env::require(env::var::cache_dir) + "/" + std::to_string(id) + std::string(ext);

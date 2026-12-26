@@ -22,6 +22,9 @@ template <typename T = double> using opt = std::optional<T>;
 #pragma GCC diagnostic ignored "-Wpedantic"
 using u128 = unsigned __int128;
 #pragma GCC diagnostic pop
+
+template <typename X = double, typename Y = double>
+struct pt { X x; Y y; };
 }
 
 namespace qstorm::k {
@@ -49,9 +52,6 @@ inline constexpr double hann_lobe  /* Hann main lobe (bins)           */ = 4.0;
 template <typename T = double> inline constexpr T INF                    = std::numeric_limits<T>::infinity();
 template <typename T = double> inline constexpr T min_normal             = std::numeric_limits<T>::min();
 template <typename T = double> inline constexpr T pi_v                   = std::numbers::pi_v<T>;
-
-template <typename X = double, typename Y = double>
-struct pt { X x; Y y; };
 
 struct Modifier { double (*fwd)(double); double (*inv)(double); };
 inline constexpr Modifier Lin{[](double x) { return x; }, [](double x) { return x; }};

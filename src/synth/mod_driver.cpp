@@ -30,27 +30,12 @@ double Adsr::release_origin() const {
   const double x1 = adsr.bound.x1;
   const double s  = adsr.bound.sustain;
   if (s >= x0 && s <= x1) return s;
-  return adsr.stage.empty() ? x1 : double(adsr.stage.back().level.c0.x);
+  return adsr.stage.empty() ? x1 : adsr.stage.back().level.c0.x;
 }
 
-double Adsr::initial_pitch() const {
-  for (const algorithm::ADSR::Stage& st : adsr.stage)
-    if (st.pitch && double(st.pitch->c0.y) > 0.0) return double(st.pitch->c0.y);
-  return 0.0;
-}
-
-void Adsr::eval(double x, double gain_scale, double pitch_scale) {
-  const double lvl = algorithm::cross_level(adsr.stage, x, level_i);
-  current          = gain_scale * std::exp(lvl * k::DbToLn);
-  if (const opt<double> p = algorithm::cross_pitch(adsr.stage, x, pitch_i)) {
-    current_pitch = pitch_scale * (*p);
-    current_oct
-      = (*current_pitch > 0.0 && base_pitch > 0.0) ? std::log2(*current_pitch / base_pitch) : 0.0;
-  }
-  else {
-    current_pitch = std::nullopt;
-    current_oct   = 0.0;
-  }
+void Adsr::eval(double x, double shift) {
+  const double lvl = algorithm::cross_level(adsr, x, level_i) + shift;
+  current          = log_scale ? std::exp(lvl * k::DbToLn) : lvl;
 }
 
 void Adsr::load(double target_rho) {
@@ -66,15 +51,13 @@ void Adsr::tune(double target_rho) {
 
 void Adsr::gate_on() {
   if (adsr.stage.empty()) {
-    state         = state_held;
-    current       = 1.0;
-    current_oct   = 0.0;
-    current_pitch = std::nullopt;
+    state   = state_held;
+    current = log_scale ? 1.0 : adsr.bound.y1;
     return;
   }
   reset();
   state = state_held;
-  eval(adsr.bound.x0, 1.0, 1.0);
+  eval(adsr.bound.x0, 0.0);
 }
 
 void Adsr::gate_off() {
@@ -83,43 +66,31 @@ void Adsr::gate_off() {
     reset();
     return;
   }
-  if (!(rel_origin < double(adsr.bound.x1))) {
+  if (!(rel_origin < adsr.bound.x1)) {
     reset();
     return;
   }
 
-  const double x_pos = std::min(double(adsr.bound.x0) + (rho > 0.0 ? pos / rho : 0.0), rel_origin);
+  const double x_pos = std::min(adsr.bound.x0 + (rho > 0.0 ? pos / rho : 0.0), rel_origin);
   std::size_t  yi    = level_i;
-  const double xy    = algorithm::cross_level(adsr.stage, x_pos, yi);
+  const double xy    = algorithm::cross_level(adsr, x_pos, yi);
   std::size_t  xi    = 0;
-  const double y0    = algorithm::cross_level(adsr.stage, rel_origin, xi);
-  rel_scale          = std::exp((xy - y0) * k::DbToLn);
-
-  std::size_t pidx  = pitch_i;
-  std::size_t xp    = 0;
-  const opt   p_cur = algorithm::cross_pitch(adsr.stage, x_pos, pidx);
-  const opt   p0    = algorithm::cross_pitch(adsr.stage, rel_origin, xp);
-  rel_pitch_scale   = (p_cur && p0 && *p0 > 0.0) ? (*p_cur / *p0) : 1.0;
+  const double y0    = algorithm::cross_level(adsr, rel_origin, xi);
+  rel_shift          = xy - y0;
 
   pos     = 0.0;
   level_i = 0;
-  pitch_i = 0;
   state   = state_releasing;
-  eval(rel_origin, rel_scale, rel_pitch_scale);
+  eval(rel_origin, rel_shift);
 }
 
 void Adsr::reset() {
-  pos             = 0.0;
-  rel_origin      = release_origin();
-  rel_scale       = 1.0;
-  rel_pitch_scale = 1.0;
-  base_pitch      = initial_pitch();
-  level_i         = 0;
-  pitch_i         = 0;
-  state           = state_idle;
-  current         = 0.0;
-  current_oct     = 0.0;
-  current_pitch   = std::nullopt;
+  pos        = 0.0;
+  rel_origin = release_origin();
+  rel_shift  = 0.0;
+  level_i    = 0;
+  state      = state_idle;
+  current    = 0.0;
 }
 
 double Adsr::step() {
@@ -128,18 +99,18 @@ double Adsr::step() {
 
   if (state == state_held) {
     pos += 1.0;
-    const double x = std::min(double(adsr.bound.x0) + (rho > 0.0 ? pos / rho : 0.0), rel_origin);
-    eval(x, 1.0, 1.0);
+    const double x = std::min(adsr.bound.x0 + (rho > 0.0 ? pos / rho : 0.0), rel_origin);
+    eval(x, 0.0);
     return current;
   }
 
   pos += 1.0;
   const double x = rel_origin + (rho > 0.0 ? pos / rho : 0.0);
-  if (x >= double(adsr.bound.x1)) {
+  if (x >= adsr.bound.x1) {
     reset();
     return 0.0;
   }
-  eval(x, rel_scale, rel_pitch_scale);
+  eval(x, rel_shift);
   return current;
 }
 

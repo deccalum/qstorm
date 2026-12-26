@@ -3,309 +3,337 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <numeric>
-#include <optional>
+#include <cstdint>
 #include <span>
+#include <tuple>
 #include <utility>
 #include <variant>
 
+#include "algorithm/axis_signal.h"
 #include "algorithm/dsp_envelope.h"
 #include "algorithm/math_constant.h"
+#include "algorithm/math_quadratic.h"
 #include "algorithm/math_scalar.h"
-#include "algorithm/math_solver.h"
 #include "algorithm/sim_drift.h"
+#include "atom/atom_constant.h"
 
 namespace qstorm::atom {
-template <std::size_t I = 0>
-vec<Window> extract_window_pos(const Signal<>& signal, const Factor& factor) {
-  if constexpr (I + 1 < std::variant_size_v<Factor>) {
-    if (factor.index() != I) return extract_window_pos<I + 1>(signal, factor);
+namespace {
+template <typename R>
+void window_domain(const vec<R>& domain, Window& window) {
+  const std::size_t n = domain.size();
+  window.floor.reserve(n);
+  window.peak.reserve(n);
+  window.root.reserve(n);
+  for (const R& each : domain) {
+    window.floor.push_back(each.floor);
+    window.peak.push_back(each.peak);
+    window.root.emplace_back(each);
   }
-  vec<ADSR>   adsr;
-  vec<Window> window;
+}
+}
 
-  const vec<std::variant_alternative_t<I, decltype(Domain::root)>> domain_root
-    = root(signal, std::get<I>(factor), adsr);
-  for (std::size_t j = 0; j < domain_root.size(); ++j) {
-    const Domain domain{domain_root[j].floor, domain_root[j].peak, domain_root[j]};
-    window.push_back(Window{domain, adsr[j]});
+void extract_window_pos(const Signal<>& signal, const Factor& factor, Window& window) {
+  if (const thunder::Factor* f = std::get_if<thunder::Factor>(&factor)) {
+    const vec<thunder::Root> thunder = thunder::root(signal, *f, window.adsr);
+    window_domain(thunder, window);
+  }
+  else if (const ocean::Factor* f = std::get_if<ocean::Factor>(&factor)) {
+    const vec<ocean::Root> ocean = ocean::root(signal, *f, window.adsr);
+    window_domain(ocean, window);
+  }
+}
+
+Window extract_window(const Signal<>& signal, const Pcm& pcm_mono, const Factor& factor,
+                      const algorithm::Transform& transform) {
+  Window window{};
+  extract_window_pos(signal, factor, window);
+  const std::size_t n       = window.adsr.size();
+  const ms          pcm_end = pcm_mono.x1();
+  window.pcm.resize(n);
+  window.tf.resize(n);
+  for (std::size_t k = 0; k < n; ++k) {
+    const ADSR::Bound& bound         = window.adsr[k].bound;
+    const ms           x1            = std::min(bound.x1, pcm_end);
+    window.pcm[k]                    = pcm_mono[bound.x0, x1];
+    const Signal wave                = window.pcm[k].as<double>();
+    window.tf[k]                     = algorithm::forward(wave, transform);
+    const algorithm::Shape3D shape   = algorithm::power_shape(window.tf[k]);
+    const algorithm::Shape2D held    = shape.peak_hold();
+    const opt<pt<>>          support = held.support();
+    if (support) window.z1 = window.z1 ? std::max(*window.z1, support->y) : support->y;
   }
 
   return window;
 }
 
-WindowBatch extract_window(const Signal<>& signal, const Pcm& pcm_mono, const Factor& factor,
-                           const algorithm::Transform& spec) {
-  WindowBatch batch{};
-  batch.window = extract_window_pos(signal, factor);
-  batch.pcm.reserve(batch.window.size());
-  batch.tf.reserve(batch.window.size());
-  for (const Window& each : batch.window) {
-    const double             x0      = each.adsr.bound.x0;
-    const double             x1      = std::min<double>(each.adsr.bound.x1, pcm_mono.x1());
-    const Pcm                clip    = pcm_mono[ms{x0}, ms{x1}];
-    const Signal             part    = clip.as<double>();
-    algorithm::TimeFrequency tf      = algorithm::forward(part, spec);
-    const opt                support = algorithm::power_shape(tf).peak_hold().support();
-    if (support) batch.z1 = batch.z1 ? std::max(*batch.z1, support->y) : support->y;
-    batch.pcm.push_back(clip);
-    batch.tf.push_back(std::move(tf));
-  }
-
-  return batch;
-}
-
 namespace movement {
-ADSR reconstruct_adsr(const Raw& source, std::span<const std::size_t> breakpt, double energy,
-                      const Raw* pitch_source = nullptr) {
-  if (source.size() < 2 || breakpt.size() < 2) return {};
+void extract_moving_adsr(const Signal<>& level, Contour& contour) {
+  const std::size_t             n       = level.size();
+  const double                  step    = level.step();
+  const std::span<const double> y       = level.span();
+  const double                  noise   = algorithm::noise_variance(y);
+  const vec<std::size_t>        breakpt = algorithm::bic_quadratic_breakpoints(level, noise);
+  const ADSR                    adsr    = algorithm::adsr_from_knots(level, breakpt);
 
-  const vec<algorithm::Quadratic<ms, db>::Knot> knot
-    = algorithm::linked_knot<ms, db>(source, breakpt);
-  if (knot.size() < 2) return {};
-
-  vec<algorithm::Quadratic<ms, hz>::Knot> pitch_knot;
-  const bool with_pitch = pitch_source != nullptr && pitch_source->size() == source.size();
-  if (with_pitch) pitch_knot = algorithm::linked_knot<ms, hz>(*pitch_source, breakpt);
-
-  vec<ADSR::Stage> stage;
-  stage.reserve(knot.size() - 1);
-  for (std::size_t k = 0; k + 1 < knot.size(); ++k) {
-    const ADSR::Level level = algorithm::span_crosspoint<ms, db>(source, breakpt[k], breakpt[k + 1],
-                                                                 knot[k], knot[k + 1]);
-    opt<ADSR::Pitch>  pitch;
-
-    if (with_pitch && pitch_knot.size() == knot.size() && pitch_knot[k].y > 0.0
-        && pitch_knot[k + 1].y > 0.0) {
-      pitch = algorithm::span_crosspoint<ms, hz>(*pitch_source, breakpt[k], breakpt[k + 1],
-                                                 pitch_knot[k], pitch_knot[k + 1]);
-    }
-
-    stage.push_back(ADSR::Stage{level, pitch});
-  }
-
-  double peak_x = knot.front().x;
-  double peak_y = -k::INF<>;
-  vec    pos;
-  vec    pow;
-  double tot_pow = 0.0;
-  pos.reserve(source.size());
-  pow.reserve(source.size());
-  for (auto&& [px, py] : source) {
-    const double x = px;
-    const double y = py;
-
-    if (y > peak_y) {
-      peak_y = y;
-      peak_x = x;
-    }
-
-    const double p = db{y, db::log}[db::pow];
-    pos.push_back(x);
-    pow.push_back(p);
-    tot_pow += p;
-  }
-
-  ms sustain = knot.back().x;
-  for (std::size_t k = 1; k + 1 < knot.size(); ++k) {
-    if (knot[k].x > peak_x) {
-      sustain = knot[k].x;
-      break;
-    }
-  }
-
-  const double center = tot_pow > 0.0 ? algorithm::weighted_average(pos, pow)
-                                      : std::midpoint<double>(knot.front().x, knot.back().x);
-
-  const ADSR::Bound bound{
-    .x0      = knot.front().x,
-    .peak    = ms{peak_x},
-    .sustain = sustain,
-    .x1      = knot.back().x,
-    .y1      = knot.back().y,
-    .energy  = energy,
-    .center  = ms{center},
-  };
-
-  return ADSR{bound, std::move(stage)};
-}
-
-opt<ADSR> extract_adsr_threshold(const Signal<>& spc, double energy) {
-  opt<ADSR>                        adsr;
-  const opt                        level = algorithm::envelope_level(spc);
-  const k::pt<std::size_t, double> peak  = algorithm::envelope_peak(spc);
-
-  const double threshold = *level - peak.y;
-  const ms     x_peak{spc.x_axis()[peak.x]};
-  const double attack  = algorithm::attack_time(spc, threshold, 0.0);
-  const double release = algorithm::release_time(spc, threshold, 0.0);
-  const double sustain = algorithm::sustain_level(spc, threshold);
-  const double decay   = algorithm::release_time(spc, sustain, 0.0);
-  const ms     center{algorithm::temporal_centroid(spc)};
-  const ms     x0{x_peak - attack};
-  const ms     x_sustain{x_peak + decay};
-  const ms     x1{x_peak + release};
-  const double y_end = spc[x1];
-
-  const ADSR::Bound bound{
-    .x0      = x0,
-    .peak    = x_peak,
-    .sustain = x_sustain,
-    .x1      = x1,
-    .y1      = db{y_end, db::log},
-    .energy  = energy,
-    .center  = center,
-  };
-
-  adsr = ADSR{bound, {}};
-  return adsr;
-}
-
-std::pair<ADSR, k::pt<>> extract_moving_adsr(const Raw& level, const Raw& centroid, double energy) {
-  const vec    delta = algorithm::difference(level.val, std::identity{});
-  const double var   = std::max(0.5 * algorithm::variance(delta, std::identity{}, 0), k::eps);
-  const Raw*   pitch = centroid.size() == level.size() ? &centroid : nullptr;
-  const vec<std::size_t> breakpt = algorithm::bic_quadratic_breakpoints(level, var);
-  ADSR                   adsr    = reconstruct_adsr(level, breakpt, energy, pitch);
-
-  vec         residual;
+  vec         resid(n);
   std::size_t seg = 0;
-  residual.reserve(level.size());
-  for (auto [x, y] : level) residual.push_back(y - algorithm::cross_level(adsr.stage, x, seg));
+  std::size_t i   = 0;
+  for (auto [x, yi] : level) resid[i++] = yi - algorithm::cross_level(adsr, x, seg);
+  const pt<> ou = algorithm::residual_ou(resid, step);
 
-  const k::pt ou = algorithm::residual_ou(residual, level.axis.step());
-  return {std::move(adsr), ou};
+  contour.adsr.push_back(adsr);
+  contour.ou.push_back(ou);
 }
 
-std::pair<ADSR, k::pt<>> extract_moving_adsr(const algorithm::Shape3D& sp, double energy) {
-  const Qtz& qx = sp.x_axis();
-  Raw        level{sp.power_db(), qx};
-  Raw        centroid{sp.centroid(), qx};
-  return extract_moving_adsr(level, centroid, energy);
+void extract_moving_adsr(const algorithm::Shape3D& sp, Contour& contour) {
+  const Qtz&         qx   = sp.x_axis();
+  const std::int32_t bits = std::llround(-sp.y0()[db::log] / k::DbPerBit);
+  const Signal       level{sp.power_db(), qx, bits, db::log};
+  extract_moving_adsr(level, contour);
+}
+
+void moving_bands(const algorithm::Shape3D& sp, Contour& contour, std::span<const Weight> weight,
+                  double band_per_oct) {
+  (void)weight;
+  const std::size_t  nx       = sp.nx();
+  const Qtz&         qx       = sp.x_axis();
+  const db           y0       = sp.y0();
+  const double       floor_db = y0[db::log];
+  const double       floor_pw = y0[db::pow];
+  const std::int32_t bits     = std::llround(-floor_db / k::DbPerBit);
+
+  const algorithm::Shape2D ref  = sp.xz0(0);
+  const std::size_t        nz   = ref.nz();
+  const vec<pt<>>          edge = Axis::log_grid(ref.z(0), ref.z(nz - 1), band_per_oct);
+
+  vec<pt<>> active_edge;
+  active_edge.reserve(edge.size());
+  for (const pt<>& e : edge)
+    if (ref.band(e.x, e.y).nz() > 0) active_edge.push_back(e);
+
+  for (const pt<>& e : active_edge) {
+    vec             y_raw(nx);
+    vec             z_val(nx);
+    vec             s_val(nx);
+    vec<bool>       valid(nx, false);
+    vec<pt<ms, hz>> z_pts(nx);
+    vec<pt<ms, hz>> s_pts(nx);
+
+    for (std::size_t t = 0; t < nx; ++t) {
+      const algorithm::Shape2D sub = sp.xz0(t).band(e.x, e.y);
+      const field::Power       pow = sub.power();
+      y_raw[t]                     = std::max(pow[db::log], floor_db);
+      if (pow[db::pow] > floor_pw) {
+        z_val[t] = sub.centroid();
+        s_val[t] = sub.spread();
+        valid[t] = true;
+      }
+    }
+
+    const algorithm::Shape2D ref_sub = ref.band(e.x, e.y);
+    const double             mid_z   = 0.5 * (ref_sub.z(0) + ref_sub.z(ref_sub.nz() - 1));
+    std::size_t              first_v = 0;
+    while (first_v < nx && !valid[first_v]) ++first_v;
+    double last_z = first_v < nx ? z_val[first_v] : mid_z;
+    double last_s = first_v < nx ? s_val[first_v] : 0.0;
+
+    for (std::size_t t = 0; t < nx; ++t) {
+      if (valid[t]) {
+        last_z = z_val[t];
+        last_s = s_val[t];
+      }
+      else {
+        z_val[t] = last_z;
+        s_val[t] = last_s;
+      }
+
+      const ms x = ms{qx[t]};
+      z_pts[t]   = {x, hz{z_val[t]}};
+      s_pts[t]   = {x, hz{s_val[t]}};
+    }
+
+    const Signal level{std::move(y_raw), qx, bits, db::log};
+    extract_moving_adsr(level, contour);
+
+    const double                  z_noise = algorithm::noise_variance(z_val);
+    const vec<std::size_t>        z_bp    = algorithm::bic_quadratic_breakpoints(z_pts, z_noise);
+    const algorithm::ADSR<ms, hz> z_adsr  = algorithm::adsr_from_knots<ms, hz>(z_pts, z_bp);
+    contour.center.push_back(z_adsr);
+
+    const double                  s_noise = algorithm::noise_variance(s_val);
+    const vec<std::size_t>        s_bp    = algorithm::bic_quadratic_breakpoints(s_pts, s_noise);
+    const algorithm::ADSR<ms, hz> s_adsr  = algorithm::adsr_from_knots<ms, hz>(s_pts, s_bp);
+    contour.spread.push_back(s_adsr);
+  }
+}
+
+BandSummary band_summary(const Contour& contour, std::size_t idx) {
+  std::size_t  zi = 0;
+  std::size_t  si = 0;
+  const ms     tc = contour.adsr[idx].bound.center;
+  const double zc = algorithm::cross_level(contour.center[idx], tc, zi);
+  const double sc = algorithm::cross_level(contour.spread[idx], tc, si);
+  const db     yp = contour.adsr[idx].bound.peak.y;
+  return {zc, sc, yp};
+}
+
+void decimate_filter_parameters();
+void decimate_bands();
+void decimate_adsr_stages() {
+  /*
+    a stage continuiing to decline/ascend from prevoius point could become one
+    stage by merge.
+    extracting neglible bands or merging present ones might work, might also need
+    A/B audible testing in studio/.
+
+  Decimation:
+    - Percentage Decimation: adsr stages rated by significance 0..1. The output is
+      rendered and audible at any percent or decimated to a clear A-D-S-R stage.
+    - Weighted: A band or a selection of bands selected as (in)significance 0..1.
+      Weight also applicable on the time axis.
+  */
 }
 }
 
 namespace matrix {
 Signal<> activation_envelope(const algorithm::TimeFrequency& tf, const vec<>& spectrum,
                              const vec<>& activation) {
-  const double top = *std::ranges::max_element(spectrum);
-  Signal       envelope{algorithm::time_axis(tf), algorithm::bit_depth(tf), db::log, 1};
-  std::size_t  i = 0;
+  const double       top  = *std::ranges::max_element(spectrum);
+  const Qtz          qx   = algorithm::time_axis(tf);
+  const std::int32_t bits = algorithm::bit_depth(tf);
+  Signal             env{qx, bits, db::log, 1};
+  std::size_t        i = 0;
 
-  for (auto [x, y] : envelope) {
+  for (auto [x, y] : env) {
     (void)x;
     y = db{activation[i++] * top, db::pow};
   }
 
-  return envelope;
+  return env;
 }
 
-vec<Atom> extract_atom(const algorithm::TimeFrequency& tf, const Matrix& W, const Matrix& H,
-                       const Relevance& relevance) {
-  const std::size_t nz = W.row.n;
-  const std::size_t nk = W.col.n;
-  const std::size_t nx = H.col.n;
-  const Qtz         qx = H.col;
-  const Qtz         qz = W.row;
-  vec<Atom>         atom;
-  atom.reserve(nk);
+Atom extract_atom(const algorithm::TimeFrequency& tf, const Matrix& W, const Matrix& H) {
+  const std::size_t n  = W.col.n;
+  const std::size_t nf = W.row.n;
+  const std::size_t nt = H.col.n;
+  const vec         spectrum(nf);
+  const vec         activation(nt);
 
-  for (std::size_t k = 0; k < nk; ++k) {
-    Raw spectrum;
-    spectrum.val.resize(nz);
-    for (std::size_t f = 0; f < nz; ++f) spectrum.val[f] = W.cell[f * nk + k];
-    spectrum.axis = qz;
+  Atom atom{};
+  atom.spectrum.resize(n, spectrum);
+  atom.activation.resize(n, activation);
+  atom.octave.resize(n);
+  atom.density.resize(n);
+  atom.spectral.resize(n);
+  atom.adsr.resize(n);
 
-    Raw activation;
-    activation.val.resize(nx);
-    for (std::size_t t = 0; t < nx; ++t) activation.val[t] = H.cell[k * nx + t];
-    activation.axis  = qx;
-    const double top = *std::ranges::max_element(activation.val);
-
-    const algorithm::Shape2D col = algorithm::shape(tf, spectrum.val, top);
-    auto [oct, oct_val]          = col.oct_density();
-    Raw density{std::move(oct_val), oct};
-
-    const Signal        spc   = activation_envelope(tf, spectrum.val, activation.val);
-    const opt<Spectral> shape = spectral::extract_spectrum(col);
-    const opt<ADSR>     adsr  = movement::extract_adsr_threshold(spc, relevance.share[k]);
-
-    atom.push_back(Atom{
-      .spectrum   = std::move(spectrum),
-      .activation = std::move(activation),
-      .density    = std::move(density),
-      .spectral   = shape,
-      .adsr       = adsr,
-    });
+  for (std::size_t k = 0; k < n; ++k) {
+    for (std::size_t f = 0; f < nf; ++f) atom.spectrum[k][f] = W.cell[f * n + k];
+    for (std::size_t t = 0; t < nt; ++t) atom.activation[k][t] = H.cell[k * nt + t];
+    const double top = *std::ranges::max_element(atom.activation[k]);
+    const Shp2D  col = algorithm::shape(tf, atom.spectrum[k], top);
+    const Signal env = activation_envelope(tf, atom.spectrum[k], atom.activation[k]);
+    std::tie(atom.octave[k], atom.density[k]) = col.oct_density();
+    atom.spectral[k]                          = spectral::extract_spectrum(col);
+    atom.adsr[k]                              = algorithm::adsr_threshold(env);
   }
 
   return atom;
 }
+
+Factorization atomize(const algorithm::TimeFrequency& tf, const Ard& factor) {
+  const Matrix V        = floored_power_matrix(tf);
+  auto [W, H]           = init_factorization(V, factor);
+  const vec       rw    = algorithm::row_weight(tf);
+  const double    ce    = algorithm::effective_cells(tf);
+  const Relevance rel   = non_neg_matrix_factorization(V, W, H, factor, rw, ce);
+  const vec       resid = algorithm::band_residual(tf, rel.residual);
+  const Atom      atom  = extract_atom(tf, W, H);
+  return {rel, resid, atom};
+}
+
+Group group_atom(const vvec<>& spectrum, const vvec<>& activation, const vvec<>& density) {
+  const vvec             pair_cos     = cos_matrix(spectrum);
+  const vvec             pair_corr    = corr_matrix(activation);
+  const vvec<bool>       pair_rel     = shift_related(activation);
+  const vec<std::size_t> spectrum_set = complete_linkage(pair_cos, overlap_related(density));
+  const vec<std::size_t> event_set    = complete_linkage(pair_corr, pair_rel);
+  return {pair_cos, pair_corr, pair_rel, spectrum_set, event_set};
+}
+
+vec<std::size_t> link_density(std::span<const Qtz> axis, const vvec<>& density) {
+  const Qtz        oct      = algorithm::spectral::axis::Octave<>::combine(axis);
+  const vvec       oct_den  = algorithm::spectral::axis::Octave<>::resample(axis, density, oct);
+  const vvec       pair_cos = cos_matrix(oct_den);
+  const vvec<bool> pair_rel = overlap_related(oct_den);
+  return complete_linkage(pair_cos, pair_rel);
+}
 }
 
 namespace spectral {
-Spectral extract_spectrum(const algorithm::Shape2D& sp) {
-  Spectral     spectral;
-  const opt    level  = sp.level();
-  const double center = sp.centroid();
-  const k::pt  edge   = sp.edge(*level);
-  const k::pt  peak   = sp.peak();
-
-  spectral = Spectral{
-    .peak     = {hz(peak.x), peak.y},
-    .center   = hz{center},
+opt<Spectral> extract_spectrum(const algorithm::Shape2D& sp) {
+  const opt<db> lvl = sp.level();
+  if (!lvl) return std::nullopt;
+  return Spectral{
+    .peak     = sp.peak(),
+    .centroid = sp.centroid(),
     .spread   = sp.spread(),
-    .lo       = hz{edge.x},
-    .hi       = hz{edge.y},
+    .edge     = sp.edge(*lvl),
     .tilt     = sp.tilt(),
     .flatness = sp.flatness(),
   };
-
-  return spectral;
 }
 
-vec<BandAtom> extract_band(const algorithm::TimeFrequency& tf, double bands_per_octave) {
-  const algorithm::Shape3D sp     = algorithm::power_shape(tf);
-  const algorithm::Shape2D avg    = sp.mean();
-  const std::size_t        nz     = sp.nz();
-  const Qtz&               qx     = sp.x_axis();
-  const Qtz                qz     = algorithm::freq_axis(tf);
-  const double             y0_pow = sp.y0()[db::pow];
-  const long long          lo     = std::llround(bands_per_octave * std::log2(avg.z(0)));
-  const long long          hi     = std::llround(bands_per_octave * std::log2(avg.z(nz - 1)));
-  const double             hf     = 0.5 / bands_per_octave;
-  const double             nom    = std::exp2(hf) - std::exp2(-hf);
+BroadBand static_bands(const algorithm::Shape2D& sp, double band_per_oct) {
+  const std::size_t nz   = sp.nz();
+  const double      z_lo = sp.z(0);
+  const double      z_hi = sp.z(nz - 1);
+  const vec<pt<>>   edge = Axis::log_grid(z_lo, z_hi, band_per_oct);
+  const std::size_t base = std::holds_alternative<Axis>(sp.d.z_axis.variant)
+                           ? std::get<Axis>(sp.d.z_axis.variant).k0
+                           : 0;
 
-  vec<BandAtom> extracted;
-  for (long long m = lo; m <= hi; ++m) {
-    const double             z0 = m == lo ? 0.0 : std::exp2((m - 0.5) / bands_per_octave);
-    const double             z1 = m == hi ? k::INF<> : std::exp2((m + 0.5) / bands_per_octave);
-    const algorithm::Shape3D b  = sp.band(z0, z1);
-    if (b.nz() == 0) continue;
-
-    const algorithm::Shape2D b_avg = avg.band(z0, z1);
-    if (!(b_avg.power()[db::pow] > y0_pow)) continue;
-
-    Raw               spectrum{vec(nz, 0.0), qz};
-    const std::size_t r0 = b.d.z0 - sp.d.z0;
-    const std::size_t r1 = b.d.z1 - sp.d.z0;
-    for (std::size_t r = r0; r < r1; ++r) spectrum.val[r] = avg.bin_power(r);
-
-    const double         center = b_avg.centroid();
-    const double         span   = b_avg.z(b_avg.nz() - 1) - b_avg.z(0);
-    const double         width  = std::max(span, center * nom);
-    const Spectral::Band band(hz{center}, width, db{b_avg.power_db(), db::log});
-
-    extracted.push_back(BandAtom{
-      .band       = band,
-      .spectrum   = std::move(spectrum),
-      .activation = Raw{b.power_db(), qx},
-      .frequency  = Raw{b.centroid(), qx},
-      .width      = Raw{  b.spread(), qx},
-    });
+  BroadBand band{};
+  for (const pt<>& e : edge) {
+    const algorithm::Shape2D sub = sp.band(e.x, e.y);
+    if (sub.nz() == 0) continue;
+    const field::Power    pow      = sub.power();
+    const Axis&           axis     = std::get<Axis>(sub.d.z_axis.variant);
+    const field::Centroid centroid = sub.centroid();
+    const field::Spread   spread   = sub.spread();
+    band.axis.push_back(axis);
+    band.centroid.push_back(centroid);
+    band.spread.push_back(spread);
+    band.power.push_back(pow);
+    vec<>& row = band.spectrum.emplace_back(nz, 0.0);
+    for (std::size_t r = axis.k0 - base; r < axis.k1 - base; ++r) row[r] = sp.bin_power(r);
   }
 
-  return extracted;
+  return band;
+}
+
+BroadBand static_bands(const algorithm::TimeFrequency& tf, double band_per_oct) {
+  const algorithm::Shape3D sp   = algorithm::power_shape(tf);
+  const algorithm::Shape2D avg  = sp.mean();
+  BroadBand                band = static_bands(avg, band_per_oct);
+  const Qtz&               qx   = sp.x_axis();
+  const std::int32_t       bits = algorithm::bit_depth(tf);
+  band.qz                       = algorithm::freq_axis(tf);
+
+  const std::size_t n = band.axis.size();
+  band.activation.reserve(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    const Axis&              axis  = band.axis[i];
+    const double             z0    = avg.z(axis.k0);
+    const double             z1    = avg.z(axis.k1 - 1);
+    const double             z_hi  = std::nextafter(z1, k::INF<>);
+    const algorithm::Shape3D dim   = sp.band(z0, z_hi);
+    vec                      level = dim.power_db();
+    band.activation.emplace_back(std::move(level), qx, bits, db::log);
+  }
+
+  return band;
 }
 }
 

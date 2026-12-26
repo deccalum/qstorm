@@ -29,6 +29,9 @@ template <std::floating_point T = double> constexpr T mul(T initial, T delta) {
 template <std::floating_point T = double> inline T oct(T initial, T delta) {
   return initial * std::exp2(delta);
 }
+template <std::floating_point T = double> inline T db_mul(T initial, T delta) {
+  return initial * std::exp(delta * T{k::DbToLn});
+}
 
 template <typename S, typename T = double> concept Tune = requires(S& s, T rho) { s.tune(rho); };
 
@@ -222,38 +225,62 @@ struct Lag {
 
 // ********************************************************
 // *** [Adsr] Rate-Invariant algorithm::ADSR Driver     ***
-// *** Evaluates level (dB -> linear) & optional pitch  ***
+// *** log_scale=true: dB -> linear, false: raw curve   ***
 // *** states: idle, held, releasing                    ***
 // ********************************************************
-#
 struct Adsr {
-  algorithm::ADSR adsr{};
+  algorithm::ADSR<> adsr{};
+  bool              log_scale = false;
 
  private:
   static constexpr std::uint8_t state_idle      = 0;
   static constexpr std::uint8_t state_held      = 1;
   static constexpr std::uint8_t state_releasing = 2;
 
-  double       rho             = 0.0;
-  double       pos             = 0.0;
-  double       rel_origin      = 0.0;
-  double       rel_scale       = 1.0;
-  double       rel_pitch_scale = 1.0;
-  double       base_pitch      = 0.0;
-  std::size_t  level_i         = 0;
-  std::size_t  pitch_i         = 0;
-  std::uint8_t state           = state_idle;
-  double       current         = 0.0;
-  double       current_oct     = 0.0;
-  opt<double>  current_pitch{};
+  double       rho        = 0.0;
+  double       pos        = 0.0;
+  double       rel_origin = 0.0;
+  double       rel_shift  = 0.0;
+  std::size_t  level_i    = 0;
+  std::uint8_t state      = state_idle;
+  double       current    = 0.0;
 
   double release_origin() const;
-  double initial_pitch() const;
-  void   eval(double x, double gain_scale, double pitch_scale);
+  void   eval(double x, double shift);
 
  public:
   Adsr() = default;
-  Adsr(algorithm::ADSR adsr) : adsr(std::move(adsr)) {}
+  Adsr(algorithm::ADSR<> adsr, bool log_scale = false)
+    : adsr(std::move(adsr)), log_scale(log_scale) {}
+
+  template <typename X, typename Y, typename S>
+  static Adsr convert(const algorithm::ADSR<X, Y, S>& src, bool log = false) {
+    algorithm::ADSR
+    dst {
+      .bound = {
+        .x0      = src.bound.x0,
+        .y0      = src.bound.y0,
+        .peak    = {src.bound.peak.x, src.bound.peak.y},
+        .sustain = src.bound.sustain,
+        .x1      = src.bound.x1,
+        .y1      = src.bound.y1,
+        .center  = src.bound.center, },
+      .stage = vec<algorithm::ADSR<>::Stage>(src.stage.size()),
+    };
+
+    for (std::size_t i = 0; i < src.stage.size(); ++i) {
+      const auto& s      = src.stage[i].level;
+      dst.stage[i].level = {
+        .c0  = { s.c0.x,  s.c0.y, s.c0.slope},
+        .c   = {  s.c.x,   s.c.y,  s.c.slope},
+        .c1  = { s.c1.x,  s.c1.y, s.c1.slope},
+        .qc0 = {s.qc0.a, s.qc0.b,    s.qc0.c},
+        .qc1 = {s.qc1.a, s.qc1.b,    s.qc1.c},
+      };
+    }
+
+    return {std::move(dst), log};
+  }
 
   void          load(double target_rho);
   void          tune(double target_rho);
@@ -262,8 +289,6 @@ struct Adsr {
   void          reset();
   bool          active() const { return state != state_idle; }
   const double& value() const { return current; }
-  opt<double>   pitch() const { return current_pitch; }
-  const double& pitch_oct() const { return current_oct; }
   double        step();
   void          step_buffer(std::span<double> buffer);
 };

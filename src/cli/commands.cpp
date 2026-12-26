@@ -4,11 +4,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <expected>
 #include <filesystem>
 #include <generator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <print>
@@ -20,19 +20,20 @@
 #include "algorithm/axis_signal.h"
 #include "algorithm/axis_spectrum.h"
 #include "algorithm/dsp_transform.h"
-#include "algorithm/math_scalar.h"
 #include "algorithm/sim_matrix.h"
 #include "atom/atom_constant.h"
 #include "atom/atom_extractor.h"
+#include "atom/atom_sweeper.h"
 #include "io/audio_device.h"
 #include "io/bridge.h"
 #include "io/database.h"
 #include "io/interpret_file.h"
 #include "io/native_session.h"
-#include "io/plot_waveform.h"
+#include "synth/midi_ghost.h"
+#include "synth/synth_preset.h"
 
 namespace qstorm::cli {
-using TF      = algorithm::TimeFrequency;
+using TFreq   = algorithm::TimeFrequency;
 using Shape3D = algorithm::Shape3D;
 
 // ********************************************************
@@ -42,46 +43,52 @@ using Shape3D = algorithm::Shape3D;
 namespace library {
 void ingest_source(const char* directory) {
   const std::filesystem::path folder(directory);
-  const std::string           origin = folder.parent_path().filename().string();
-  const std::string           domain = folder.filename().string();
   vec<std::filesystem::path>  file(std::filesystem::directory_iterator(folder), {});
   std::ranges::sort(file);
   for (const std::filesystem::path& each : file) {
     if (!io::audio(each)) continue;
-    const std::string  stem = each.stem().string();
-    const std::int64_t id   = std::stoll(stem.substr(0, stem.find(env::described)));
-
     const std::expected<io::Probe, int> probed = io::probe(each);
     const int device_bits = io::native::session().in_use() ? io::native::session().sink().bit_depth
                                                            : io::default_sink().value().bit_depth;
-    const int bits        = std::clamp(probed->org.bit_depth.value_or(device_bits), 4, 24);
+    const int bits        = std::clamp(probed->original.bit_depth.value_or(device_bits), 4, 24);
     const std::expected<Pcm, int> transcoded = io::transcode(each, *probed, bits);
     const vec<std::byte>          audio      = io::flac_encode(*transcoded, bits).value();
 
-    table::write_audio(id, domain, origin, *probed, bits, stem, audio);
-    decode_source(id);
-    std::println(io::output, "{}", id);
+    table::Transaction tx;
+    table::upsert_from<table::source>(*probed, bits, audio);
+    table::prune_blobs();
+    tx.commit();
+    decode_source(probed->id);
+    std::println(io::output, "{}", probed->id);
   }
 }
 
 void decode_source(std::int64_t source_id) {
-  const table::source source        = table::find<table::source>(source_id);
-  const std::string   sample_file   = io::path(source_id, ".sample");
-  const std::string   log_mono_file = io::path(source_id, ".log_mono");
-  const std::string   lin_mono_file = io::path(source_id, ".lin_mono");
-  const std::string   waveform_file = io::path(source_id, ".waveform");
+  const table::source source   = table::find<table::source>(source_id);
+  const std::string   sample   = io::path(source_id, ".sample");
+  const std::string   log_mono = io::path(source_id, ".log_mono");
+  const std::string   lin_mono = io::path(source_id, ".lin_mono");
+  const std::string   waveform = io::path(source_id, ".waveform");
 
   std::generator<Signal<>>   sam_chunk = io::sample_chunk(*source.audio, source.bit_depth);
   std::generator<Signal<>>   log_chunk = io::log_mono_chunk(*source.audio, source.bit_depth);
   std::generator<Signal<>>   lin_chunk = io::lin_mono_chunk(*source.audio, source.bit_depth);
   std::generator<vec<Level>> lvl_chunk = io::level_chunk(*source.audio, source.bit_depth);
 
-  io::write_cache<Signal<>>(sample_file, sam_chunk);
-  io::write_cache<Signal<>>(log_mono_file, log_chunk);
-  io::write_cache<Signal<>>(lin_mono_file, lin_chunk);
-  io::write_cache<vec<Level>>(waveform_file, lvl_chunk);
+  io::write_cache<Signal<>>(sample, sam_chunk);
+  io::write_cache<Signal<>>(log_mono, log_chunk);
+  io::write_cache<Signal<>>(lin_mono, lin_chunk);
+  io::write_cache<vec<Level>>(waveform, lvl_chunk);
+  std::string level = std::filesystem::path(waveform).filename().string();
 
-  table::write_decoded(source_id, sample_file, log_mono_file, lin_mono_file, waveform_file);
+  table::upsert(table::decoded{source_id, io::filesignal(sample), io::filesignal(log_mono),
+                               io::filesignal(lin_mono), io::cache<vec<Level>>(level, {})});
+}
+
+void cache_health() {
+  for (const table::decoded& row : table::select<table::decoded>())
+    if (!row.sample.ok() || !row.log_mono.ok() || !row.lin_mono.ok() || !row.waveform.valid())
+      decode_source(row.source_id);
 }
 }
 
@@ -91,168 +98,355 @@ void decode_source(std::int64_t source_id) {
 
 namespace extract {
 void extract_window(std::int64_t source_id, std::int64_t dna_id) {
-  const table::decoded dcode  = table::find<table::decoded>(source_id);
-  const table::dna     dna    = table::find<table::dna>(dna_id);
-  const table::source  source = table::find<table::source>(source_id);
+  table::decoded dcode = table::find<table::decoded>(source_id);
+  if (!dcode.log_mono.ok()) {
+    library::decode_source(source_id);
+    dcode = table::find<table::decoded>(source_id);
+  }
+  const table::dna    dna    = table::find<table::dna>(dna_id);
+  const table::source source = table::find<table::source>(source_id);
 
-  const Signal            env_win  = *dcode.log_mono;
-  const Pcm               pcm_mono = io::flac_decode(*source.audio, 0.0).as(ch::mono);
-  const atom::WindowBatch batch    = atom::extract_window(env_win, pcm_mono, dna.factor);
+  const Signal       env_win  = *dcode.log_mono;
+  const Pcm          pcm_mono = io::flac_decode(*source.audio, 0.0).as(ch::mono);
+  const atom::Window batch    = atom::extract_window(env_win, pcm_mono, dna.factor);
 
-  table::write_window_extraction(dcode, dna, env_win, batch);
+  table::Transaction tx;
+  if (batch.z1) {
+    table::source row = source;
+    row.z1            = row.z1 ? std::max(*row.z1, *batch.z1) : *batch.z1;
+    table::upsert(row);
+  }
+
+  const table::extraction ext
+    = table::insert_from<table::extraction>(dcode, dna, env_win.x_bound());
+  table::insert_batch<table::window>(ext, batch, io::flac_encode(batch.pcm, source.bit_depth));
+  table::insert_batch<table::transform>(ext, batch);
+  tx.commit();
 }
 
 void atomize(std::int64_t window_id, std::int64_t index, std::int64_t ard_id, int ch) {
   const table::window    w      = table::latest<table::window>(window_id, index);
   const table::transform tf_row = table::find<table::transform>(w.extraction, w.index, w.revision);
   const table::ard       ard    = table::find<table::ard>(ard_id);
+  const table::source    src    = table::follow<table::source>(w);
+  table::Transaction     tx;
 
-  const TF&            tf       = *tf_row.data;
-  const matrix::Matrix V        = matrix::floored_power_matrix(tf);
-  auto [W, H]                   = init_factorization(V, ard.factor);
-  const vec               rw    = algorithm::row_weight(tf);
-  double                  ce    = algorithm::effective_cells(tf);
-  const matrix::Relevance rel   = non_neg_matrix_factorization(V, W, H, ard.factor, rw, ce);
-  const vec               resid = algorithm::band_residual(tf, rel.residual);
-  const vec<atom::Atom>   atoms = atom::matrix::extract_atom(tf, W, H, rel);
-  table::write_atomization(w, ard, ch, rel, resid, atoms);
+  const TFreq&                      tf = *tf_row.data;
+  const atom::matrix::Factorization f  = atom::matrix::atomize(tf, ard.factor);
+
+  const Signal         pcm      = io::flac_decode(*w.audio, w.offset).as<double>();
+  const std::size_t    n_atom   = f.atom.spectrum.size();
+  const matrix::Matrix V        = matrix::power_matrix(tf);
+  const vvec           restruct = matrix::reconstruct_power(f.atom.spectrum, f.atom.activation);
+  vec<vvec<>>          mask;
+  mask.reserve(n_atom);
+  for (std::size_t k = 0; k < n_atom; ++k)
+    mask.push_back(matrix::component_mask(f.atom.spectrum, f.atom.activation, restruct, V, {k}));
+
+  const vec<Signal<>> audio = algorithm::mask_signal(pcm, tf, mask, false);
+  const double        x0    = algorithm::sample_axis(tf).pos;
+
+  const table::atomization atm = table::insert_from<table::atomization>(w, ard, f, f.relevance, ch);
+  vec<opt<atom::ADSR::Bound>> shifted_adsr;
+  shifted_adsr.reserve(n_atom);
+  for (const opt<atom::ADSR>& each : f.atom.adsr)
+    shifted_adsr.push_back(each ? opt<atom::ADSR::Bound>{each->bound.shifted(-x0)} : std::nullopt);
+  vec<vec<std::byte>> au = io::flac_encode(audio, src.bit_depth);
+
+  table::insert_batch<table::atom>(atm, f.relevance, f.atom, ms{x0}, shifted_adsr, au);
+  tx.commit();
 }
 
 void group_atom(std::int64_t atom_id) {
-  using namespace qstorm::matrix;
-  const table::atomization a        = table::find<table::atomization>(atom_id);
-  const vec<table::atom>   live     = table::select_live_atom(atom_id);
-  const auto [spectrum, activation] = table::split_spectrum_activation(live);
+  const table::atomization a = table::find<table::atomization>(atom_id);
+  const vec<table::atom>   live
+    = table::select_where<table::atom, &table::atom::relevant>(atom_id, true);
+  const vec<std::int64_t>   live_idx = qr::pluck(live, &table::atom::index);
+  const atom::Atom          soa      = qr::to_soa<atom::Atom>(live);
+  const atom::matrix::Group g = atom::matrix::group_atom(soa.spectrum, soa.activation, soa.density);
 
-  const vvec pair_cos  = cos_matrix(spectrum);
-  const vvec pair_corr = corr_matrix(activation);
-  vvec       density;
-  for (const table::atom& each : live) density.push_back(each.density);
+  table::Transaction    tx;
+  const table::grouping grp = table::insert_from<table::grouping>(a);
+  table::insert_upper_triangle<table::atom_pair, &table::atom_pair::atom, &table::atom_pair::other>(
+    live_idx, grp, g);
 
-  const vvec<bool>       pair_rel     = shift_related(activation);
-  const vec<std::size_t> spectrum_set = complete_linkage(pair_cos, overlap_related(density));
-  const vec<std::size_t> event_set    = complete_linkage(pair_corr, pair_rel);
-  table::write_group(a, live, pair_cos, pair_corr, pair_rel, spectrum_set, event_set);
+  vec<table::atom_group> member;
+  member.reserve(live.size());
+  for (std::size_t i = 0; i < live.size(); ++i)
+    member.push_back({grp.id, live[i].index, live[g.spectrum[i]].index, live[g.event[i]].index});
+  table::insert(member);
+  tx.commit();
 }
 
-void link_atom_density(const char* domain, const char* source, const char* atomization) {
-  const table::link             scope  = table::link_scope(domain, source, atomization);
-  const vec<table::atomization> window = table::select_link_window(scope);
+void link_atom_density(const vec<std::string>& domain, const vec<std::int64_t>& src_ids,
+                       const vec<std::int64_t>& atm_ids) {
+  table::Transaction      tx;
+  vec<table::atomization> window;
+  if (!atm_ids.empty()) {
+    for (const table::atomization& each :
+         table::select_in<table::atomization, &table::atomization::id>(atm_ids)) {
+      const table::source src = table::follow<table::source>(each);
+      if (!domain.empty() && (!src.domain || !std::ranges::contains(domain, *src.domain))) continue;
+      if (!src_ids.empty() && !std::ranges::contains(src_ids, src.id)) continue;
+      window.push_back(each);
+    }
+  }
+  else {
+    for (const table::source& src : table::select<table::source>()) {
+      if (!domain.empty() && (!src.domain || !std::ranges::contains(domain, *src.domain))) continue;
+      if (!src_ids.empty() && !std::ranges::contains(src_ids, src.id)) continue;
+      const vec<table::extraction> exts = table::select<table::extraction>(src.id);
+      if (exts.empty()) continue;
+      std::map<std::int64_t, table::atomization> latest_by_idx;
+      for (const table::atomization& each : table::select<table::atomization>(exts.back().id))
+        latest_by_idx.insert_or_assign(each.index, each);
+      for (const auto& [idx, each] : latest_by_idx) window.push_back(each);
+    }
+  }
 
   vec<std::pair<std::int64_t, std::int64_t>> member;
   vec<Qtz>                                   axis;
   vvec                                       density;
-
-  for (const table::atomization& each_a : window)
-    for (const table::atom& each : table::select_live_atom(each_a.id)) {
+  for (const table::atomization& each_a : window) {
+    for (const table::atom& each :
+         table::select_where<table::atom, &table::atom::relevant>(each_a.id, true)) {
       member.emplace_back(each_a.id, each.index);
       axis.push_back(each.octave);
       density.push_back(each.density);
     }
+  }
 
-  const Qtz  oct      = algorithm::spectral::axis::Octave<double>::combine(axis);
-  const vvec oct_den  = algorithm::spectral::axis::Octave<double>::resample(axis, density, oct);
-  const vvec pair_cos = matrix::cos_matrix(oct_den);
-  const vvec<bool>       pair_rel = matrix::overlap_related(oct_den);
-  const vec<std::size_t> link_set = matrix::complete_linkage(pair_cos, pair_rel);
-  table::write_link(scope, member, link_set);
+  const vec<std::size_t> link_set = atom::matrix::link_density(axis, density);
+  const table::link lnk = table::insert_returning(table::link{0, {}, domain, src_ids, atm_ids});
+
+  vec<table::atom_link> rows;
+  rows.reserve(member.size());
+  for (std::size_t i = 0; i < member.size(); ++i)
+    rows.push_back({lnk.id, member[i].first, member[i].second, member[link_set[i]].first,
+                    member[link_set[i]].second});
+
+  table::insert(rows);
+  tx.commit();
 }
 
 void subtract_reconstruction(std::int64_t atom_id) {
+  table::Transaction       tx;
   const table::atomization a    = table::find<table::atomization>(atom_id);
   const table::transform tf_row = table::find<table::transform>(a.extraction, a.index, a.revision);
-  const vec<table::atom> atom   = table::select<table::atom>(atom_id);
-  const auto [spectrum, activation] = table::split_spectrum_activation(atom);
+  const vec<table::atom> atoms  = table::select<table::atom>(atom_id);
+  const atom::Atom       soa    = qr::to_soa<atom::Atom>(atoms);
 
-  const TF& tf    = *tf_row.data;
-  const TF  layer = matrix::residual_tf(tf, spectrum, activation, matrix::power_matrix(tf));
-  table::write_residual(a, layer);
-}
+  const TFreq& tf = *tf_row.data;
+  const TFreq  layer
+    = matrix::residual_tf(tf, soa.spectrum, soa.activation, matrix::power_matrix(tf));
 
-static void extract_band_with(std::int64_t atom_id, std::int64_t ard_id, double bands_per_octave) {
-  const table::atomization a    = table::find<table::atomization>(atom_id);
-  const table::transform tf_row = table::find<table::transform>(a.extraction, a.index, a.revision);
-  const table::ard       ard    = table::find<table::ard>(ard_id);
-  const vec<table::atom> live   = table::select_live_atom(atom_id);
-  const algorithm::Transform spec = algorithm::spec_of(*tf_row.data);
-
-  vec<Qtz>                 sample_axis;
-  vec<vec<atom::BandAtom>> extracted;
-  sample_axis.reserve(live.size());
-  extracted.reserve(live.size());
-  for (const table::atom& each : live) {
-    const double off = each.offset ? *each.offset : ms{0.0};
-    const Signal sig = io::flac_decode(*each.audio, off).as<double>();
-    const TF     tf  = algorithm::forward(sig, spec);
-    sample_axis.push_back(algorithm::sample_axis(tf));
-    extracted.push_back(atom::spectral::extract_band(tf, bands_per_octave));
-  }
-
-  table::write_band(a, live, ard, sample_axis, extracted);
+  table::upsert_from<table::residual>(a, layer);
+  table::prune_blobs();
+  tx.commit();
 }
 
 void extract_band(std::int64_t atom_id, std::int64_t ard_id) {
-  extract_band_with(atom_id, ard_id, 3.0);
+  extract_band_octave(atom_id, ard_id, 3.0);
 }
 
 void extract_band_octave(std::int64_t atom_id, std::int64_t ard_id, double bands_per_octave) {
-  extract_band_with(atom_id, ard_id, bands_per_octave);
+  const table::atomization a    = table::find<table::atomization>(atom_id);
+  const table::transform tf_row = table::find<table::transform>(a.extraction, a.index, a.revision);
+  const table::ard       ard    = table::find<table::ard>(ard_id);
+  const vec<table::atom> live
+    = table::select_where<table::atom, &table::atom::relevant>(atom_id, true);
+  const algorithm::Transform spec = algorithm::spec_of(*tf_row.data);
+
+  table::Transaction tx;
+  table::remove<table::atom_band>(a.id);
+  for (const table::atom& each : live) {
+    const TFreq tf = algorithm::forward(
+      io::flac_decode(*each.audio, each.offset.value_or(ms{0.0})).as<double>(), spec);
+    const Qtz             sample      = algorithm::sample_axis(tf);
+    const atom::BroadBand child_batch = atom::spectral::static_bands(tf, bands_per_octave);
+    double                tot_pow     = 0.0;
+    for (const atom::field::Power& p : child_batch.power) tot_pow += p[db::pow];
+    vec<double> energy;
+    energy.reserve(child_batch.power.size());
+    for (const atom::field::Power& p : child_batch.power)
+      energy.push_back(tot_pow > 0.0 ? p[db::pow] / tot_pow : 0.0);
+
+    table::insert_batch<table::atom_band>(a, ard, child_batch, each.index, sample, energy);
+  }
+  tx.commit();
 }
 
-void extract_filter(std::int64_t atom_id) {
-  const table::atomization    a        = table::find<table::atomization>(atom_id);
-  const vec<table::atom>      live     = table::select_live_atom(atom_id);
-  const vec<table::atom_band> band_row = table::select_atom_band(atom_id);
-  (void)live;
-  (void)band_row;
+void extract_moving_bands(std::int64_t atom_id) { extract_moving_bands_octave(atom_id, 3.0); }
 
-  vec<std::int64_t>              atom_idx;
-  vec<opt<std::int64_t>>         band_idx;
-  vec<opt<atom::Spectral::Band>> band;
-  vec<vec<atom::Filter>>         filter_chain;
-  table::write_filter(a, atom_idx, band_idx, band, filter_chain);
+void extract_moving_bands_octave(std::int64_t atom_id, double bands_per_octave) {
+  const table::atomization a    = table::find<table::atomization>(atom_id);
+  const table::transform tf_row = table::find<table::transform>(a.extraction, a.index, a.revision);
+  const vec<table::atom> live
+    = table::select_where<table::atom, &table::atom::relevant>(atom_id, true);
+  const double               variance = algorithm::band_level_variance(*tf_row.data);
+  const algorithm::Transform spec     = algorithm::spec_of(*tf_row.data);
+
+  table::Transaction tx;
+  table::remove_scoped<table::atom_adsr, &table::atom_adsr::band_index>(a.id, false, true);
+  for (const table::atom& each : live) {
+    const TFreq tf = algorithm::forward(
+      io::flac_decode(*each.audio, each.offset.value_or(ms{0.0})).as<double>(), spec);
+    atom::movement::Contour contour;
+    atom::movement::moving_bands(algorithm::power_shape(tf), contour, {}, bands_per_octave);
+    for (std::size_t b = 0; b < contour.adsr.size(); ++b) {
+      if (contour.adsr[b].stage.empty()) continue;
+      const atom::movement::BandSummary sum    = atom::movement::band_summary(contour, b);
+      const std::int64_t                bi_val = b;
+      const opt<std::int64_t>           bi{bi_val};
+      const pt<>                        ou = b < contour.ou.size() ? contour.ou[b] : pt<>{0.0, 0.0};
+      const table::atom_adsr            adsr_row = table::insert_from<table::atom_adsr>(
+        a, each.index, bi, variance, contour.adsr[b], ou, sum);
+      table::insert_batch<table::adsr_stage>(adsr_row, contour.adsr[b].relative_stages());
+      if (b < contour.center.size() && !contour.center[b].stage.empty()) {
+        const table::atom_center ctr
+          = table::insert_from<table::atom_center>(adsr_row, contour.center[b]);
+        table::insert_batch<table::center_stage>(ctr, contour.center[b].relative_stages());
+      }
+      if (b < contour.spread.size() && !contour.spread[b].stage.empty()) {
+        const table::atom_spread spr
+          = table::insert_from<table::atom_spread>(adsr_row, contour.spread[b]);
+        table::insert_batch<table::spread_stage>(spr, contour.spread[b].relative_stages());
+      }
+    }
+  }
+  tx.commit();
 }
 
 void extract_adsr(std::int64_t atom_id) {
   const table::atomization a    = table::find<table::atomization>(atom_id);
   const table::transform tf_row = table::find<table::transform>(a.extraction, a.index, a.revision);
-  const vec<table::atom> live   = table::select_live_atom(atom_id);
-  const vec<table::atom_band> band_row = table::select_atom_band(atom_id);
+  const vec<table::atom> live
+    = table::select_where<table::atom, &table::atom::relevant>(atom_id, true);
+  const vec<table::atom_band> band_row = table::select<table::atom_band>(atom_id);
 
   const double               variance = algorithm::band_level_variance(*tf_row.data);
+  const int                  bits     = algorithm::bit_depth(*tf_row.data);
   const algorithm::Transform spec     = algorithm::spec_of(*tf_row.data);
 
-  vec<std::int64_t>              atom_idx;
-  vec<opt<std::int64_t>>         band_idx;
-  vec<opt<atom::Spectral::Band>> band;
-  vec<atom::ADSR>                contour;
-  vec<k::pt<>>                   drift_ou;
+  table::Transaction tx;
+  table::remove_scoped<table::atom_adsr, &table::atom_adsr::band_index>(a.id, true, true);
   for (const table::atom& each : live) {
-    const double  energy = each.adsr ? each.adsr->energy : 0.0;
-    const double  off    = each.offset ? *each.offset : ms{0.0};
-    const Signal  sig    = io::flac_decode(*each.audio, off).as<double>();
-    const TF      tf     = algorithm::forward(sig, spec);
-    const Shape3D sp     = algorithm::power_shape(tf);
-    auto [adsr, ou]      = atom::movement::extract_moving_adsr(sp, energy);
-
-    atom_idx.push_back(each.index);
-    band_idx.push_back(std::nullopt);
-    band.push_back(std::nullopt);
-    contour.push_back(std::move(adsr));
-    drift_ou.push_back(ou);
+    const TFreq tf = algorithm::forward(
+      io::flac_decode(*each.audio, each.offset.value_or(ms{0.0})).as<double>(), spec);
+    atom::movement::Contour contour;
+    atom::movement::extract_moving_adsr(algorithm::power_shape(tf), contour);
+    if (contour.adsr.empty() || contour.adsr.front().stage.empty()) continue;
+    const pt<>             ou = contour.ou.empty() ? pt<>{0.0, 0.0} : contour.ou.front();
+    const table::atom_adsr adsr_row
+      = table::insert_from<table::atom_adsr>(a, each.index, variance, contour.adsr.front(), ou);
+    table::insert_batch<table::adsr_stage>(adsr_row, contour.adsr.front().relative_stages());
+    if (!contour.center.empty() && !contour.center.front().stage.empty()) {
+      const table::atom_center ctr
+        = table::insert_from<table::atom_center>(adsr_row, contour.center.front());
+      table::insert_batch<table::center_stage>(ctr, contour.center.front().relative_stages());
+    }
+    if (!contour.spread.empty() && !contour.spread.front().stage.empty()) {
+      const table::atom_spread spr
+        = table::insert_from<table::atom_spread>(adsr_row, contour.spread.front());
+      table::insert_batch<table::spread_stage>(spr, contour.spread.front().relative_stages());
+    }
   }
 
   for (const table::atom_band& each_band : band_row) {
-    const atom::Raw raw{each_band.activation, each_band.qx};
-    auto [adsr, ou] = atom::movement::extract_moving_adsr(raw, {}, each_band.energy);
-    atom_idx.push_back(each_band.atom);
-    band_idx.push_back(each_band.band_index);
-    band.push_back(each_band.band);
-    contour.push_back(std::move(adsr));
-    drift_ou.push_back(ou);
+    atom::movement::Contour contour;
+    atom::movement::extract_moving_adsr(Signal{each_band.activation, each_band.qx, bits, db::log},
+                                        contour);
+    if (contour.adsr.empty() || contour.adsr.front().stage.empty()) continue;
+    const pt<>                        ou = contour.ou.empty() ? pt<>{0.0, 0.0} : contour.ou.front();
+    const atom::movement::BandSummary sum{each_band.centroid, each_band.spread, each_band.power};
+    const table::atom_adsr            adsr_row
+      = table::insert_from<table::atom_adsr>(each_band, variance, contour.adsr.front(), ou, sum);
+    table::insert_batch<table::adsr_stage>(adsr_row, contour.adsr.front().relative_stages());
+  }
+  tx.commit();
+}
+
+void extract_filter(std::int64_t atom_id) {
+  const table::atomization a    = table::find<table::atomization>(atom_id);
+  const table::transform tf_row = table::find<table::transform>(a.extraction, a.index, a.revision);
+  const vec<table::atom_band> band_row = table::select<table::atom_band>(atom_id);
+  const TFreq&                tf       = *tf_row.data;
+  const Shape3D               sp       = algorithm::power_shape(tf);
+  const double                rho      = algorithm::sample_axis(tf).rho;
+
+  atom::BroadBand mb = qr::to_soa<atom::BroadBand>(band_row);
+  mb.axis.reserve(band_row.size());
+  for (const table::atom_band& each : band_row) {
+    const std::size_t k0 = each.k0 ? *each.k0 : 0;
+    const std::size_t k1 = each.k1 ? *each.k1 : each.spectrum.size();
+    mb.axis.push_back(std::get<atom::Axis>(sp.d.z_axis.band(k0, k1).variant));
   }
 
-  table::write_adsr(a, atom_idx, band_idx, band, variance, contour, drift_ou);
+  atom::Sweeper swept = atom::filter::sweep_filters(mb, rho);
+
+  table::Transaction tx;
+  table::remove_scoped<table::atom_filter, &table::atom_filter::band_index>(a.id, false, true);
+  for (std::size_t i = 0; i < swept.filter.size(); ++i) {
+    if (swept.filter[i].empty()) continue;
+    opt<synth::noise::Config<double>> noise;
+    if (i < swept.noise.size()) noise = synth::noise::config_of(swept.noise[i]);
+    const atom::movement::BandSummary sum{band_row[i].centroid, band_row[i].spread,
+                                          band_row[i].power};
+    const table::atom_filter flt = table::insert_from<table::atom_filter>(band_row[i], sum, noise);
+
+    vec<bool>                               parallel;
+    vec<synth::filter::SpecVariant<double>> specs;
+    for (const atom::Filter& stage_flt : swept.filter[i]) {
+      for (const synth::filter::SpecVariant<double>& spec : synth::filter::spec_stages(stage_flt)) {
+        parallel.push_back(stage_flt.parallel);
+        specs.push_back(spec);
+      }
+    }
+    table::insert_batch<table::filter_stage>(flt, parallel, specs);
+  }
+  tx.commit();
+}
+
+void extract_atom_filter(std::int64_t atom_id) {
+  const table::atomization a    = table::find<table::atomization>(atom_id);
+  const table::transform tf_row = table::find<table::transform>(a.extraction, a.index, a.revision);
+  const vec<table::atom> live
+    = table::select_where<table::atom, &table::atom::relevant>(atom_id, true);
+  const TFreq& tf  = *tf_row.data;
+  const double rho = algorithm::sample_axis(tf).rho;
+
+  vec<algorithm::Shape2D> shape_target;
+  shape_target.reserve(live.size());
+  for (const table::atom& each : live)
+    shape_target.push_back(algorithm::shape(tf, each.spectrum, 1.0));
+
+  atom::Sweeper swept = atom::filter::sweep_filters(shape_target, rho);
+
+  table::Transaction tx;
+  table::remove_scoped<table::atom_filter, &table::atom_filter::band_index>(a.id, true, false);
+  for (std::size_t i = 0; i < swept.filter.size(); ++i) {
+    if (swept.filter[i].empty()) continue;
+    opt<synth::noise::Config<double>> noise;
+    if (i < swept.noise.size()) noise = synth::noise::config_of(swept.noise[i]);
+    const atom::field::Centroid       centroid = live[i].spectral ? live[i].spectral->centroid
+                                                                  : shape_target[i].centroid();
+    const atom::field::Spread         spread   = live[i].spectral ? live[i].spectral->spread
+                                                                  : shape_target[i].spread();
+    const atom::movement::BandSummary sum{centroid, spread, shape_target[i].power()};
+    const table::atom_filter          flt
+      = table::insert_from<table::atom_filter>(a, live[i].index, sum, noise);
+
+    vec<bool>                               parallel;
+    vec<synth::filter::SpecVariant<double>> specs;
+    for (const atom::Filter& stage_flt : swept.filter[i]) {
+      for (const synth::filter::SpecVariant<double>& spec : synth::filter::spec_stages(stage_flt)) {
+        parallel.push_back(stage_flt.parallel);
+        specs.push_back(spec);
+      }
+    }
+    table::insert_batch<table::filter_stage>(flt, parallel, specs);
+  }
+  tx.commit();
 }
 
 void reconstruct(std::int64_t atom_id, std::int64_t ard_id) {
@@ -273,39 +467,24 @@ void reconstruct_octave(std::int64_t atom_id, std::int64_t ard_id, double bands_
 // ********************************************************
 
 namespace play {
-void play_batch_pos(std::int64_t atom_id, const char*, double pos) {
-  const table::atomization a    = table::find<table::atomization>(atom_id);
-  const table::transform tf_row = table::find<table::transform>(a.extraction, a.index, a.revision);
-
-  auto                         mixer = std::make_unique<io::native::Mixer>();
-  io::native::InstrumentTrack& track = mixer->add_instrument(2);
-  io::native::Automation       clip;
-  track.clip.push_back(std::move(clip));
-
-  const double start_x = algorithm::sample_axis(*tf_row.data).pos + pos;
-  io::native::session().init(std::move(mixer), ms{start_x}, true);
-}
-
-void play_batch(std::int64_t atom_id, const char* shape) { play_batch_pos(atom_id, shape, 0.0); }
-
-static void play_masked(std::int64_t atom_id, const char* atom_list) {
+void play_atom_set(std::int64_t atom_id, const vec<std::int64_t>& atoms) {
   const table::atomization a    = table::find<table::atomization>(atom_id);
   const table::window      w    = table::find<table::window>(a.extraction, a.index, a.revision);
   const table::transform tf_row = table::find<table::transform>(a.extraction, a.index, a.revision);
-  const vec<table::atom> atom   = table::select<table::atom>(atom_id);
-  const auto [spectrum, activation] = table::split_spectrum_activation(atom);
+  const vec<table::atom> all_atoms = table::select<table::atom>(atom_id);
+  const atom::Atom       soa       = qr::to_soa<atom::Atom>(all_atoms);
 
-  const TF&            tf       = *tf_row.data;
+  const TFreq&         tf       = *tf_row.data;
   const matrix::Matrix V        = matrix::power_matrix(tf);
-  const vvec           restruct = matrix::reconstruct_power(spectrum, activation);
-  const bool           residual = atom_list == nullptr;
+  const vvec           restruct = matrix::reconstruct_power(soa.spectrum, soa.activation);
+  const bool           residual = atoms.empty();
   vec<vvec<>>          mask;
   if (residual) { mask.push_back(matrix::residual_mask(restruct, V)); }
   else {
     vec<std::size_t> member;
-    for (std::int64_t each : table::comma_number(atom_list))
-      member.push_back(std::ranges::find(atom, each, &table::atom::index) - atom.begin());
-    mask.push_back(matrix::component_mask(spectrum, activation, restruct, V, member));
+    for (std::int64_t each : atoms)
+      member.push_back(std::ranges::find(all_atoms, each, &table::atom::index) - all_atoms.begin());
+    mask.push_back(matrix::component_mask(soa.spectrum, soa.activation, restruct, V, member));
   }
   const Signal pcm   = io::flac_decode(*w.audio, w.offset).as<double>();
   const Signal audio = algorithm::mask_signal(pcm, tf, mask, residual).front();
@@ -313,13 +492,11 @@ static void play_masked(std::int64_t atom_id, const char* atom_list) {
   io::native::session().play_pcm(audio.as<std::int32_t>());
 }
 
-void play_atom_set(std::int64_t atom_id, const char* atom_list) { play_masked(atom_id, atom_list); }
-
-void play_residual(std::int64_t atom_id) { play_masked(atom_id, nullptr); }
+void play_residual(std::int64_t atom_id) { play_atom_set(atom_id, {}); }
 
 void play_audio(std::int64_t audio, double offset, double pos) {
-  const qr::oid id{audio};
-  const Pcm     pcm = table::decode_audio_blob(id, offset);
+  const table::blob<std::span<const std::byte>> flac{qr::oid{audio}, {}};
+  const Pcm                                     pcm = io::flac_decode(*flac, offset);
   io::native::session().play_pcm(pcm[ms{offset + pos}, pcm.x1()]);
 }
 }
@@ -329,147 +506,60 @@ void play_audio(std::int64_t audio, double offset, double pos) {
 // ********************************************************
 
 namespace render {
-static void write_axis(const Qtz& axis) {
-  std::fwrite(&axis.n, sizeof axis.n, 1, io::output);
-  std::fwrite(&axis.rho, sizeof axis.rho, 1, io::output);
-  std::fwrite(&axis.pos, sizeof axis.pos, 1, io::output);
-}
-
-static void write_spectrum_header(const Qtz& qx, std::uint64_t n_band, std::uint8_t log_freq) {
-  write_axis(qx);
-  std::fwrite(&n_band, sizeof n_band, 1, io::output);
-  std::fwrite(&log_freq, sizeof log_freq, 1, io::output);
-}
-
-static float floor_db_f(double p, double y0_db) {
-  return p > 0.0 ? std::max(db{p, db::pow}[db::log], y0_db) : y0_db;
-}
-
-static void render_spectrum(const TF& tf) {
-  if (const algorithm::Stft* s = std::get_if<algorithm::Stft>(&tf)) {
-    const double y0_db = db{s->y0, db::pow}[db::log];
-    write_spectrum_header(s->common.front().qx, s->common.size(), 0);
-    for (const algorithm::Stft::Band& each : s->common) write_axis(each.qz);
-    for (const algorithm::Stft::Band& each : s->common) {
-      vec<float> level;
-      level.reserve(each.pow.size());
-      for (double p : each.pow) level.push_back(floor_db_f(p, y0_db));
-      std::fwrite(level.data(), sizeof(float), level.size(), io::output);
-    }
-    return;
-  }
-
-  const algorithm::Meyer& m = std::get<algorithm::Meyer>(tf);
-  const Shape3D           sp{m.audible()};
-  write_spectrum_header(sp.x_axis(), 1, 1);
-  write_axis(m.head.qz);
-
-  const std::size_t nx    = sp.nx();
-  const std::size_t nz    = sp.nz();
-  const double      y0_db = sp.y0();
-  vec<float>        level;
-  level.reserve(nx * nz);
-  for (std::size_t t = 0; t < nx; ++t) {
-    const algorithm::SpectralShape frame = sp.xz0(t);
-    for (std::size_t f = 0; f < nz; ++f) level.push_back(floor_db_f(frame.bin_power(f), y0_db));
-  }
-  std::fwrite(level.data(), sizeof(float), level.size(), io::output);
-}
-
 void render_atom_list(std::int64_t atom_id, std::int64_t width) {
   const table::atomization a    = table::find<table::atomization>(atom_id);
   const table::transform tf_row = table::find<table::transform>(a.extraction, a.index, a.revision);
-  const TF&              tf     = *tf_row.data;
-  const Qtz              qx     = algorithm::time_axis(tf);
-  const int              bits   = algorithm::bit_depth(tf);
-  const vec<table::atom> atom   = table::select<table::atom>(atom_id);
-  const std::uint64_t    col    = width;
-  const double           n      = atom.size();
-  const std::array<double, 4> header{qx.lo(), qx.hi(), a.floor, n};
+  const TFreq&           tf     = *tf_row.data;
+  const vec<table::atom> atoms  = table::select<table::atom>(atom_id);
+  const double           absent = std::numeric_limits<double>::quiet_NaN();
 
-  std::fwrite(header.data(), sizeof(double), header.size(), io::output);
-  std::fwrite(&col, sizeof(std::uint64_t), 1, io::output);
-  const double absent = std::numeric_limits<double>::quiet_NaN();
-
-  for (const table::atom& each : atom) {
-    double peak = absent;
-    if (each.spectral) peak = each.spectral->peak.x;
-    double x0 = absent;
-    if (each.offset) x0 = *each.offset;
-    const double                index = each.index;
-    const std::array<double, 4> key{index, each.lambda, peak, x0};
-    std::fwrite(key.data(), sizeof(double), key.size(), io::output);
+  vec<std::array<double, 4>> key;
+  vvec                       activation;
+  key.reserve(atoms.size());
+  activation.reserve(atoms.size());
+  for (const table::atom& each : atoms) {
+    const double peak  = each.spectral ? each.spectral->peak.x : absent;
+    const double x0    = each.offset ? *each.offset : absent;
+    const double index = each.index;
+    key.push_back({index, each.lambda, peak, x0});
+    activation.push_back(each.activation);
   }
 
-  const double band_x0 = qx.lo();
-  const double band_x1 = qx.hi();
-
-  for (const table::atom& each : atom) {
-    const Signal                  activation{each.activation, qx, bits, db::pow};
-    const Signal                  lane    = io::sample_peak(activation, 2);
-    const Signal                  reduced = io::column_peak(lane, band_x0, band_x1, col, 2);
-    const std::span<const double> top     = reduced.span(1);
-    const vec<float>              peak(top.begin(), top.end());
-    std::fwrite(peak.data(), sizeof(float), col, io::output);
-  }
+  io::write_atom_list(algorithm::time_axis(tf), a.floor, algorithm::bit_depth(tf), width, key,
+                      activation);
 }
 
-void render_atom_batch(std::int64_t, const char*) {}
-
 void render_waveform(std::int64_t source_id, double x0, double x1, std::int64_t width) {
-  const table::decoded dcode   = table::find<table::decoded>(source_id);
-  const vec<Level>&    level   = *dcode.waveform;
-  const Level&         sample  = level.front();
-  const double         src_x0  = sample.x0();
-  const double         src_x1  = sample.x1();
-  const double         view_x0 = std::max(x0, src_x0);
-  const double         view_x1 = std::min(x1, src_x1);
-  const std::size_t    col     = width;
-  const Level          view    = io::view_wave(level, view_x0, view_x1, col, 2);
-  const double         dx      = sample.x_axis().step();
-  const std::size_t    nx      = sample[ms{view_x0}, ms{view_x1}].size();
-  const double         f_p_col = algorithm::ratio<double>(nx, col);
-
-  const std::array<double, 5> header{src_x0, src_x1, dx, sample.y0(), f_p_col};
-  vec                         lane_x;
-  for (double x : view.x_axis()) lane_x.push_back(x);
-
-  const std::array<std::uint64_t, 2> shape{view.n_ch() / 2, lane_x.size()};
-  std::fwrite(header.data(), sizeof(double), header.size(), io::output);
-  std::fwrite(shape.data(), sizeof(std::uint64_t), shape.size(), io::output);
-  std::fwrite(lane_x.data(), sizeof(double), lane_x.size(), io::output);
-
-  for (std::size_t c = 0; c < view.n_ch(); ++c) {
-    const std::span<const float> row = view.span(c);
-    std::fwrite(row.data(), sizeof(float), row.size(), io::output);
+  table::decoded dcode = table::find<table::decoded>(source_id);
+  if (!dcode.waveform.valid()) {
+    library::decode_source(source_id);
+    dcode = table::find<table::decoded>(source_id);
   }
+  io::write_waveform(*dcode.waveform, x0, x1, width);
 }
 
 void render_window(std::int64_t window_id, std::int64_t index) {
   const table::window    w      = table::latest<table::window>(window_id, index);
   const table::transform tf_row = table::find<table::transform>(w.extraction, w.index, w.revision);
-  render_spectrum(*tf_row.data);
+  io::write_spectrum(*tf_row.data);
 }
 
 void render_residual(std::int64_t atom_id) {
   const table::residual residual = table::find<table::residual>(atom_id);
-  render_spectrum(*residual.layer);
+  io::write_spectrum(*residual.layer);
 }
 
-void render_atom_set(std::int64_t atom_id, const char* atom_list) {
-  const table::atomization a     = table::find<table::atomization>(atom_id);
-  const table::transform  tf_row = table::find<table::transform>(a.extraction, a.index, a.revision);
-  const vec<table::atom>  atom   = table::select<table::atom>(atom_id);
-  const vec<std::int64_t> idx    = table::comma_number(atom_list);
+void render_atom_set(std::int64_t atom_id, const vec<std::int64_t>& atoms) {
+  const table::atomization a    = table::find<table::atomization>(atom_id);
+  const table::transform tf_row = table::find<table::transform>(a.extraction, a.index, a.revision);
+  const vec<table::atom> member
+    = table::select_in<table::atom, &table::atom::index>(atom_id, atoms);
+  const atom::Atom soa = qr::to_soa<atom::Atom>(member);
 
-  vec<table::atom> member;
-  for (std::int64_t each : idx)
-    member.push_back(*std::ranges::find(atom, each, &table::atom::index));
-  const auto [spectrum, activation] = table::split_spectrum_activation(member);
-
-  const TF& tf    = *tf_row.data;
-  const TF  layer = matrix::reconstruct_tf(tf, spectrum, activation, matrix::power_matrix(tf));
-  render_spectrum(layer);
+  const TFreq& tf = *tf_row.data;
+  const TFreq  layer
+    = matrix::reconstruct_tf(tf, soa.spectrum, soa.activation, matrix::power_matrix(tf));
+  io::write_spectrum(layer);
 }
 }
 
@@ -478,7 +568,67 @@ void render_atom_set(std::int64_t atom_id, const char* atom_list) {
 // ********************************************************
 
 namespace synthesizer {
-void voice_atom_set(std::int64_t, const char*, std::uint8_t, double) {}
+void synth_batch(std::int64_t atom_id, double pos) {
+  const vec<table::atom_adsr>   adsrs   = table::select<table::atom_adsr>(atom_id);
+  const vec<table::atom_filter> filters = table::select<table::atom_filter>(atom_id);
+
+  synth::Preset preset{};
+  preset.band.reserve(adsrs.size());
+  for (const table::atom_adsr& row : adsrs) {
+    if (!row.band_index) continue;
+    synth::BandVoice       bv{};
+    vec<atom::ADSR::Stage> amp_stages;
+    for (const table::adsr_stage& s : table::select<table::adsr_stage>(row.id))
+      amp_stages.push_back(s.stage.shifted(row.offset));
+    bv.amp = atom::ADSR{row.bound.shifted(row.offset), std::move(amp_stages)};
+    if (row.band) {
+      bv.centroid = row.band->centroid;
+      bv.spread   = row.band->spread;
+    }
+    bv.drift_tau   = row.drift_tau;
+    bv.drift_sigma = row.drift_sigma;
+
+    const vec<table::atom_center> center = table::select<table::atom_center>(row.id);
+    if (!center.empty()) {
+      vec<algorithm::ADSR<ms, hz>::Stage> c_stages;
+      for (const table::center_stage& s : table::select<table::center_stage>(row.id))
+        c_stages.push_back(s.stage.shifted(center.front().offset));
+      bv.z = algorithm::ADSR<ms, hz>{center.front().bound.shifted(center.front().offset),
+                                     std::move(c_stages)};
+    }
+    for (const table::atom_filter& fr : filters) {
+      if (fr.atom == row.atom && fr.band_index == row.band_index) {
+        bv.noise = fr.noise ? synth::noise::from_config(*fr.noise)
+                            : synth::Noise<synth::noise::white::Spec<double>, double>{};
+        for (const table::filter_stage& fs : table::select<table::filter_stage>(fr.id))
+          bv.filter.push_back(synth::filter::from_spec(fs.spec, fs.parallel));
+        break;
+      }
+    }
+    preset.band.push_back(std::move(bv));
+  }
+
+  io::native::Automation       clip;
+  auto                         mixer = std::make_unique<io::native::Mixer>();
+  io::native::InstrumentTrack& track = mixer->add_instrument(2);
+  const double                 rho   = io::native::session().sink().rho;
+  track.fader.gain                   = synth::apply_preset(track.instrument.engine, preset, rho);
+
+  clip.midi.reserve(preset.band.size() * 2);
+  double start_x = k::INF<>;
+  for (std::size_t i = 0; i < preset.band.size(); ++i) {
+    const algorithm::ADSR<ms, db>::Bound& b = preset.band[i].amp.bound;
+    synth::midi::ghost::push_slot_gate(clip.midi, i, b.x0, b.sustain);
+    start_x = std::min<double>(start_x, b.x0);
+  }
+
+  const double base   = start_x < k::INF<> ? start_x : 0.0;
+  const double origin = base + (pos > 0.0 ? pos : 0.0);
+
+  clip.sort();
+  track.clip.push_back(std::move(clip));
+  io::native::session().init(std::move(mixer), ms{origin}, true);
+}
 }
 
 // ********************************************************
@@ -492,32 +642,66 @@ void edit_window(std::int64_t window_id, std::int64_t index, const char* column,
   const table::window    prev = table::latest<table::window>(window_id, index);
   const table::transform prev_tf
     = table::find<table::transform>(prev.extraction, prev.index, prev.revision);
-  const algorithm::Transform spec     = algorithm::spec_of(*prev_tf.data);
-  table::window              w        = table::edit_window(window_id, index, column, value);
-  const table::source        source   = table::follow<table::source>(w);
-  const Pcm                  pcm_mono = io::flac_decode(*source.audio, 0.0).as(ch::mono);
-  const double               x0       = w.offset;
-  const double               x1       = std::min<double>(w.offset + w.adsr.x1, pcm_mono.x1());
-  const Pcm                  clip     = pcm_mono[ms{x0}, ms{x1}];
-  const vec<std::byte>       flac     = io::flac_encode(clip, source.bit_depth).value();
-  const TF                   tf       = algorithm::forward(clip.as<double>(), spec);
+  const algorithm::Transform spec = algorithm::spec_of(*prev_tf.data);
+  table::window              w  = table::edit_field<table::window>(column, value, window_id, index);
+  w.adsr                        = w.adsr.shifted(prev.offset - w.offset);
+  w.adsr.x0                     = prev.adsr.x0;
+  w.revision                    = prev.revision + 1;
+  const table::source  source   = table::follow<table::source>(w);
+  const Pcm            pcm_mono = io::flac_decode(*source.audio, 0.0).as(ch::mono);
+  const double         x0       = w.offset;
+  const double         x1       = std::min<double>(w.offset + w.adsr.x1, pcm_mono.x1());
+  const Pcm            clip     = pcm_mono[ms{x0}, ms{x1}];
+  const vec<std::byte> flac     = io::flac_encode(clip, source.bit_depth).value();
+  const TFreq          tf       = algorithm::forward(clip.as<double>(), spec);
 
-  table::write_window_audio(w, std::span<const std::byte>(flac), tf);
+  table::Transaction tx;
+  w.audio = table::write_blob(std::span<const std::byte>(flac));
+  table::upsert(w);
+  table::upsert_from<table::transform>(w, tf);
+  table::prune_blobs();
+  tx.commit();
 }
 
 void restore_window(std::int64_t window_id, std::int64_t index) {
-  table::restore_window(window_id, index);
+  const table::window    original = table::find<table::window>(window_id, index, std::int64_t{0});
+  const table::transform original_tf
+    = table::find<table::transform>(window_id, index, std::int64_t{0});
+  const table::window w0 = table::latest<table::window>(window_id, index);
+  table::window       w1 = w0;
+  w1.floor               = original.floor;
+  w1.peak                = original.peak;
+  w1.root                = original.root;
+  w1.offset              = original.offset;
+  w1.adsr                = original.adsr;
+  w1.audio               = original.audio;
+  w1.revision            = w0.revision + 1;
+  table::transform tf1   = original_tf;
+  tf1.revision           = w1.revision;
+  table::Transaction tx;
+  table::insert(w1);
+  table::insert(tf1);
+  tx.commit();
 }
 
 void edit_dna(std::int64_t dna_id, const char* column, const char* value) {
-  table::edit_dna(dna_id, column, value);
+  table::edit_text<table::dna>(column, value, dna_id);
 }
 
-void copy_dna(std::int64_t dna_id) { std::println(io::output, "{}", table::copy_dna(dna_id)); }
+void copy_dna(std::int64_t dna_id) {
+  table::dna copy = table::clone<table::dna>(dna_id);
+  copy.name       = std::nullopt;
+  std::println(io::output, "{}", table::insert_returning(copy).id);
+}
+
 void clear_cache(const char* table, const char* parent) { table::clear_cache(table, parent); }
 
 void clear_window_extraction() {
-  const std::size_t removed = table::clear_window_extraction();
+  table::Transaction tx;
+  const std::size_t  removed = table::remove<table::extraction>();
+  table::remove_unreferenced<table::link, table::atom_link, &table::atom_link::link>();
+  table::prune_blobs();
+  tx.commit();
   std::println(io::output, "{} extractions removed", removed);
 }
 }

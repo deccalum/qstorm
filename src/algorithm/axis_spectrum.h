@@ -165,6 +165,21 @@ struct Band {
     if (const auto* t = std::get_if<Table<T>>(&axis)) return t->width(i);
     return std::get<Octave<T>>(axis).width(i);
   }
+
+  static vec<pt<T, T>> log_grid(T z_lo, T z_hi, double bands_per_oct) {
+    const T         lo_f = std::max(z_lo, k::min_normal<T>);
+    const T         hi_f = std::max(z_hi, lo_f);
+    const long long lo   = std::llround(bands_per_oct * std::log2(lo_f));
+    const long long hi   = std::llround(bands_per_oct * std::log2(hi_f));
+    vec<pt<T, T>>   edges;
+    edges.reserve(hi - lo + 1);
+    for (long long m = lo; m <= hi; ++m) {
+      const T z0 = m == lo ? T{0} : std::exp2((m - 0.5) / bands_per_oct);
+      const T z1 = m == hi ? k::INF<T> : std::exp2((m + 0.5) / bands_per_oct);
+      edges.push_back({z0, z1});
+    }
+    return edges;
+  }
 };
 
 template <typename T = double>
@@ -278,7 +293,6 @@ struct Dim2 {
 
   T mag(std::size_t k) const { return std::sqrt(power(k)); }
   T density(std::size_t k) const { return power(k) / dz(k); }
-
   T re(std::size_t k) const { return std::get<Complex>(y_axis)[k].real(); }
   T im(std::size_t k) const { return std::get<Complex>(y_axis)[k].imag(); }
   T phase(std::size_t k) const { return std::arg(std::get<Complex>(y_axis)[k]); }
@@ -490,7 +504,7 @@ struct PowerDb {
 
 struct Peak {
   template <typename T>
-  static k::pt<T, db> field(const dim::Dim2<T>& d) {
+  static pt<T, db> field(const dim::Dim2<T>& d) {
     T    top_z{};
     T    top_d{};
     bool has = false;
@@ -618,7 +632,7 @@ struct Level {
 
 struct Edge {
   template <typename T>
-  static k::pt<T, T> field(const dim::Dim2<T>& d, db level) {
+  static pt<T, T> field(const dim::Dim2<T>& d, db level) {
     const T threshold = level[db::log];
     T       lo{};
     T       hi{};
@@ -642,7 +656,7 @@ struct Edge {
 
 struct Support {
   template <typename T>
-  static opt<k::pt<T, T>> field(const dim::Dim2<T>& d) {
+  static opt<pt<T, T>> field(const dim::Dim2<T>& d) {
     T    lo{};
     T    hi{};
     bool any = false;
@@ -655,7 +669,7 @@ struct Support {
       hi = d.z(i) + T{0.5} * d.dz(i);
     }
     if (!any) return std::nullopt;
-    return k::pt<T, T>{lo, hi};
+    return pt<T, T>{lo, hi};
   }
 };
 
@@ -704,7 +718,7 @@ struct OctaveDensity {
 
 struct Distance {
   template <typename T>
-  static k::pt<T, T> field(const dim::Dim2<T>& a, const dim::Dim2<T>& b) {
+  static pt<T, T> field(const dim::Dim2<T>& a, const dim::Dim2<T>& b) {
     const Qtz                ax_a{a.nz(), T{1} / a.dz(0), a.z(0)};
     const Qtz                ax_b{b.nz(), T{1} / b.dz(0), b.z(0)};
     const std::array<Qtz, 2> axis{ax_a, ax_b};
@@ -758,22 +772,19 @@ struct SpectralShape<spectral::dim::Dim2<T>> {
   SpectralShape<spectral::dim::Dim2<T>> octave() const { return {d.octave()}; }
   SpectralShape<spectral::dim::Dim2<T>> band(T z0, T z1) const { return {d.band(z0, z1)}; }
 
-  db           power() const { return spectral::field::Power::field(d); }
-  T            power_db() const { return spectral::field::PowerDb::field(d); }
-  k::pt<T, db> peak() const { return spectral::field::Peak::field(d); }
-  T            centroid() const { return spectral::field::Centroid::field(d); }
-  T            spread() const { return spectral::field::Spread::field(d); }
-  T            flatness() const { return spectral::field::Flatness::field(d); }
-  T            tilt() const { return spectral::field::Tilt::field(d); }
-  T            rolloff(T fraction) const { return spectral::field::Rolloff::field(d, fraction); }
-  opt<db>      level() const { return spectral::field::Level::field(d); }
-  k::pt<T, T>  edge(db level) const { return spectral::field::Edge::field(d, level); }
-  opt<k::pt<T, T>>            support() const { return spectral::field::Support::field(d); }
+  db            power() const { return spectral::field::Power::field(d); }
+  T             power_db() const { return spectral::field::PowerDb::field(d); }
+  pt<T, db>     peak() const { return spectral::field::Peak::field(d); }
+  T             centroid() const { return spectral::field::Centroid::field(d); }
+  T             spread() const { return spectral::field::Spread::field(d); }
+  T             flatness() const { return spectral::field::Flatness::field(d); }
+  T             tilt() const { return spectral::field::Tilt::field(d); }
+  T             rolloff(T fraction) const { return spectral::field::Rolloff::field(d, fraction); }
+  opt<db>       level() const { return spectral::field::Level::field(d); }
+  pt<T, T>      edge(db level) const { return spectral::field::Edge::field(d, level); }
+  opt<pt<T, T>> support() const { return spectral::field::Support::field(d); }
   std::pair<Qtz, vec<double>> oct_density(double rho = k::semioct) const {
     return spectral::field::OctaveDensity::field(d, rho);
-  }
-  k::pt<T, T> distance(const SpectralShape<spectral::dim::Dim2<T>>& other) const {
-    return spectral::field::Distance::field(d, other.d);
   }
 };
 

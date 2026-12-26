@@ -23,10 +23,36 @@
 
 namespace qstorm {
 template <typename T>
+struct ListElement {
+  using type = void;
+};
+
+template <typename U>
+struct ListElement<vec<U>> {
+  using type = U;
+};
+
+template <typename T>
 T argument(const char* text) {
-  if constexpr (std::is_same_v<T, const char*>) { return text; }
+  using Plain = std::remove_cvref_t<T>;
+  if constexpr (std::is_same_v<Plain, const char*>) { return text; }
+  else if constexpr (std::is_same_v<Plain, std::string>) { return std::string(text); }
+  else if constexpr (!std::is_void_v<typename ListElement<Plain>::type>) {
+    using Element = typename ListElement<Plain>::type;
+    const std::string_view all(text);
+    Plain                  item;
+    std::size_t            i0 = 0;
+    while (all != "all" && !all.empty() && i0 <= all.size()) {
+      const std::size_t comma = all.find(',', i0);
+      const std::size_t i1    = comma == std::string_view::npos ? all.size() : comma;
+      const std::string part(all.substr(i0, i1 - i0));
+      item.push_back(argument<Element>(part.c_str()));
+      i0 = i1 + 1;
+    }
+    return item;
+  }
   else {
-    T value{};
+    Plain value{};
     std::from_chars(text, text + std::strlen(text), value);
     return value;
   }
@@ -39,7 +65,7 @@ consteval std::size_t parameter_count(void (*)(P...)) {
 
 template <typename... P, std::size_t... i>
 void call_with_argv(void (*command)(P...), char** argv, std::index_sequence<i...>) {
-  command(argument<P>(argv[2 + i])...);
+  command(argument<std::remove_cvref_t<P>>(argv[2 + i])...);
 }
 
 template <auto command>
@@ -53,38 +79,39 @@ struct Command {
 };
 
 inline constexpr std::array command{
-  Command{          "ingest_source",           run_command<&cli::library::ingest_source>},
-  Command{          "decode_source",           run_command<&cli::library::decode_source>},
-  Command{         "extract_window",          run_command<&cli::extract::extract_window>},
-  Command{                "atomize",                 run_command<&cli::extract::atomize>},
-  Command{             "group_atom",              run_command<&cli::extract::group_atom>},
-  Command{      "link_atom_density",       run_command<&cli::extract::link_atom_density>},
-  Command{"subtract_reconstruction", run_command<&cli::extract::subtract_reconstruction>},
-  Command{           "extract_band",            run_command<&cli::extract::extract_band>},
-  Command{    "extract_band_octave",     run_command<&cli::extract::extract_band_octave>},
-  Command{         "extract_filter",          run_command<&cli::extract::extract_filter>},
-  Command{           "extract_adsr",            run_command<&cli::extract::extract_adsr>},
-  Command{            "reconstruct",             run_command<&cli::extract::reconstruct>},
-  Command{     "reconstruct_octave",      run_command<&cli::extract::reconstruct_octave>},
-  Command{             "play_audio",                 run_command<&cli::play::play_audio>},
-  Command{          "play_atom_set",              run_command<&cli::play::play_atom_set>},
-  Command{          "play_residual",              run_command<&cli::play::play_residual>},
-  Command{             "play_batch",                 run_command<&cli::play::play_batch>},
-  Command{         "play_batch_pos",             run_command<&cli::play::play_batch_pos>},
-  Command{       "render_atom_list",         run_command<&cli::render::render_atom_list>},
-  Command{      "render_atom_batch",        run_command<&cli::render::render_atom_batch>},
-  Command{        "render_waveform",          run_command<&cli::render::render_waveform>},
-  Command{          "render_window",            run_command<&cli::render::render_window>},
-  Command{        "render_residual",          run_command<&cli::render::render_residual>},
-  Command{        "render_atom_set",          run_command<&cli::render::render_atom_set>},
-  Command{         "voice_atom_set",      run_command<&cli::synthesizer::voice_atom_set>},
-  Command{             "read_table",                run_command<&cli::query::read_table>},
-  Command{            "edit_window",               run_command<&cli::query::edit_window>},
-  Command{         "restore_window",            run_command<&cli::query::restore_window>},
-  Command{               "edit_dna",                  run_command<&cli::query::edit_dna>},
-  Command{               "copy_dna",                  run_command<&cli::query::copy_dna>},
-  Command{            "clear_cache",               run_command<&cli::query::clear_cache>},
-  Command{"clear_window_extraction",   run_command<&cli::query::clear_window_extraction>},
+  Command{              "ingest_source",               run_command<&cli::library::ingest_source>},
+  Command{              "decode_source",               run_command<&cli::library::decode_source>},
+  Command{               "cache_health",                run_command<&cli::library::cache_health>},
+  Command{             "extract_window",              run_command<&cli::extract::extract_window>},
+  Command{                    "atomize",                     run_command<&cli::extract::atomize>},
+  Command{                 "group_atom",                  run_command<&cli::extract::group_atom>},
+  Command{          "link_atom_density",           run_command<&cli::extract::link_atom_density>},
+  Command{    "subtract_reconstruction",     run_command<&cli::extract::subtract_reconstruction>},
+  Command{               "extract_band",                run_command<&cli::extract::extract_band>},
+  Command{        "extract_band_octave",         run_command<&cli::extract::extract_band_octave>},
+  Command{       "extract_moving_bands",        run_command<&cli::extract::extract_moving_bands>},
+  Command{"extract_moving_bands_octave", run_command<&cli::extract::extract_moving_bands_octave>},
+  Command{               "extract_adsr",                run_command<&cli::extract::extract_adsr>},
+  Command{             "extract_filter",              run_command<&cli::extract::extract_filter>},
+  Command{        "extract_atom_filter",         run_command<&cli::extract::extract_atom_filter>},
+  Command{                "reconstruct",                 run_command<&cli::extract::reconstruct>},
+  Command{         "reconstruct_octave",          run_command<&cli::extract::reconstruct_octave>},
+  Command{                 "play_audio",                     run_command<&cli::play::play_audio>},
+  Command{              "play_atom_set",                  run_command<&cli::play::play_atom_set>},
+  Command{              "play_residual",                  run_command<&cli::play::play_residual>},
+  Command{           "render_atom_list",             run_command<&cli::render::render_atom_list>},
+  Command{            "render_waveform",              run_command<&cli::render::render_waveform>},
+  Command{              "render_window",                run_command<&cli::render::render_window>},
+  Command{            "render_residual",              run_command<&cli::render::render_residual>},
+  Command{            "render_atom_set",              run_command<&cli::render::render_atom_set>},
+  Command{                "synth_batch",             run_command<&cli::synthesizer::synth_batch>},
+  Command{                 "read_table",                    run_command<&cli::query::read_table>},
+  Command{                "edit_window",                   run_command<&cli::query::edit_window>},
+  Command{             "restore_window",                run_command<&cli::query::restore_window>},
+  Command{                   "edit_dna",                      run_command<&cli::query::edit_dna>},
+  Command{                   "copy_dna",                      run_command<&cli::query::copy_dna>},
+  Command{                "clear_cache",                   run_command<&cli::query::clear_cache>},
+  Command{    "clear_window_extraction",       run_command<&cli::query::clear_window_extraction>},
 };
 
 inline std::mutex                                                  job_lock;
@@ -94,6 +121,7 @@ bool job_waiting() { return !job_pending.empty(); }
 
 void dispatch(char** argv) {
   const Command* requested = std::ranges::find(command, std::string_view(argv[1]), &Command::name);
+  if (requested == command.end()) return;
   requested->run(argv);
 }
 

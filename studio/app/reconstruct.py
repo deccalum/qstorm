@@ -23,10 +23,6 @@ MAX_POLE_MARKS = 5
 MAX_KNOT_DOTS = 80
 DB_GRID_STEPS = (0.0, -20.0, -40.0, -60.0)
 SIXTH_OCTAVE = 2.0 ** (1.0 / 6.0)
-_POLE_PASS = {"lp": (0.0, 1.0), "hp": (1.0, -1.0), "all": (1.0, -2.0), "bypass": (1.0, 0.0)}
-_SVF_PASS = { "lp": (0.0, 0.0, 1.0), "band": (0.0, 1.0, 0.0), "hp": (1.0, -1.0, -1.0), "notch": (1.0, -1.0, 0.0), "all": (1.0, -2.0, 0.0), "bypass": (1.0, 0.0, 0.0),}
-_LADDER_PASS = { "lp6": (0, 1, 0, 0, 0), "lp12": (0, 0, 1, 0, 0), "lp18": (0, 0, 0, 1, 0), "lp24": (0, 0, 0, 0, 1), "hp6": (1, -1, 0, 0, 0), "hp12": (1, -2, 1, 0, 0), "hp18": (1, -3, 3, -1, 0), "hp24": (1, -4, 6, -4, 1), "bp6": (0, 2, -2, 0, 0), "bp12": (0, 0, 4, -8, 4), "notch": (1, -2, 2, 0, 0), "all2": (1, -4, 4, 0, 0), "bypass": (1, 0, 0, 0, 0),}
-_BIQUAD_PASS = { "lp": (0.0, 0.0, 1.0), "band": (0.0, 1.0, 0.0), "hp": (1.0, 0.0, 0.0), "notch": (1.0, 0.0, 1.0), "all": (1.0, -1.0, 1.0), "bypass": (1.0, 1.0, 1.0),}
 
 @dataclass
 class Reconstruct:
@@ -34,6 +30,7 @@ class Reconstruct:
     band: dict[int, list[Record]]
     flt: dict[tuple[int, int | None], Record]
     adsr: dict[tuple[int, int | None], Record]
+    flt_stage: dict[int, list[Record]] = field(default_factory=dict)
     stage: dict[int, list[Record]] = field(default_factory=dict)
 
     @property
@@ -45,59 +42,58 @@ class Reconstruct:
 def opt_int(value: Value) -> int | None:
     if value is None: return None
     return int(real(value))
-def latest_by_component(table: Table) -> list[Record]:
-    newest: dict[int, Any] = {}
-    parsed: list[Record] = []
-    for row in table.row:
-        each = record(table, row)
-        parsed.append(each)
-        k = int(real(each["atom"]))
-        stamp = each["time_pt"]
-        held = newest.get(k)
-        if held is None or (stamp is not None and stamp > held): newest[k] = stamp
-    return [each for each in parsed if each["time_pt"] == newest[int(real(each["atom"]))]]
+def table_records(table: Table) -> list[Record]:
+    return [record(table, row) for row in table.row]
 async def fetch(atom_id: int) -> Reconstruct:
-    band_rows = latest_by_component(await read("atom_band", atom_id))
-    flt_rows = latest_by_component(await read("atom_filter", atom_id))
-    adsr_rows = latest_by_component(await read("atom_adsr", atom_id))
+    band_rows = table_records(await read("atom_band", atom_id))
+    flt_rows = table_records(await read("atom_filter", atom_id))
+    adsr_rows = table_records(await read("atom_adsr", atom_id))
     band: dict[int, list[Record]] = {}
     for each in band_rows:
         k = int(real(each["atom"]))
         band.setdefault(k, []).append(each)
-    for items in band.values(): items.sort(key=lambda r: real(r["band_center"]))
+    for items in band.values(): items.sort(key=lambda r: real(r["centroid"]))
     flt: dict[tuple[int, int | None], Record] = {}
+    flt_ids: set[int] = set()
     for each in flt_rows:
         key = (int(real(each["atom"])), opt_int(each["band_index"]))
         flt[key] = each
+        flt_ids.add(int(real(each["id"])))
+    flt_stage: dict[int, list[Record]] = {}
+    if flt_ids:
+        for stage in table_records(await read("filter_stage")):
+            fid = int(real(stage["filter"]))
+            if fid in flt_ids: flt_stage.setdefault(fid, []).append(stage)
+        for stages in flt_stage.values(): stages.sort(key=lambda r: int(real(r["index"])))
     adsr: dict[tuple[int, int | None], Record] = {}
     for each in adsr_rows:
         key = (int(real(each["atom"])), opt_int(each["band_index"]))
         adsr[key] = each
-    return Reconstruct(atom_id, band, flt, adsr)
+    return Reconstruct(atom_id, band, flt, adsr, flt_stage)
 async def fetch_stages(recon: Reconstruct, adsr_id: int) -> list[Record]:
     cached = recon.stage.get(adsr_id)
     if cached is not None: return cached
-    table = await read("adsr_stage", adsr_id)
-    rows = [record(table, row) for row in table.row]
+    rows = table_records(await read("adsr_stage", adsr_id))
     rows.sort(key=lambda r: int(real(r["index"])))
     recon.stage[adsr_id] = rows
     return rows
-def strings(value: Value) -> list[str]:
-    if value is None: return []
-    if isinstance(value, (list, tuple)): return [str(v) for v in value]
-    return [part.strip() for part in str(value).split(",") if part.strip()]
-def filter_stages(flt_row: Record) -> list[tuple[str, str, float, float, float, bool]]:
-    families = strings(flt_row.get("stage_family"))
-    passes = strings(flt_row.get("stage_pass"))
-    fcs = reals(flt_row.get("stage_fc"))
-    qs = reals(flt_row.get("stage_q"))
-    gains = reals(flt_row.get("stage_gain"))
-    n = min(len(families), len(passes), len(fcs), len(qs), len(gains))
-    raw_par = flt_row.get("stage_parallel")
-    flags = [bool(int(v)) for v in reals(raw_par)] if raw_par is not None else []
-    flags = (flags + [False] * n)[:n]
-    return [(families[i], passes[i], fcs[i], qs[i], gains[i], flags[i]) for i in range(n)]
-def stage_groups(stages: list[tuple[str, str, float, float, float, bool]]):
+def stages_for(recon: Reconstruct, flt_row: Record | None) -> list[Record]:
+    if flt_row is None: return []
+    return recon.flt_stage.get(int(real(flt_row["id"])), [])
+def filter_stages(rows: list[Record]) -> list[tuple[str, list[float], float, float, float, bool]]:
+    parsed: list[tuple[str, list[float], float, float, float, bool]] = []
+    for row in rows:
+        par = bool(row.get("parallel"))
+        if row.get("spec_pole_fc") is not None:
+            parsed.append(("pole", reals(row.get("spec_pole_pass")), real(row["spec_pole_fc"]), 0.0, 0.0, par))
+        elif row.get("spec_svf_fc") is not None:
+            parsed.append(("svf", reals(row.get("spec_svf_pass")), real(row["spec_svf_fc"]), real(row["spec_svf_q"]), 0.0, par))
+        elif row.get("spec_ladder_fc") is not None:
+            parsed.append(("ladder", reals(row.get("spec_ladder_pass")), real(row["spec_ladder_fc"]), real(row["spec_ladder_res"]), real(row["spec_ladder_comp"]), par))
+        elif row.get("spec_biquad_fc") is not None:
+            parsed.append(("biquad", reals(row.get("spec_biquad_pass")), real(row["spec_biquad_fc"]), real(row["spec_biquad_q"]), 0.0, par))
+    return parsed
+def stage_groups(stages: list[tuple[str, list[float], float, float, float, bool]]):
     i, n = 0, len(stages)
     while i < n:
         if not stages[i][5]:
@@ -108,63 +104,60 @@ def stage_groups(stages: list[tuple[str, str, float, float, float, bool]]):
         while j < n and stages[j][5]: j += 1
         yield stages[i:j], True
         i = j
-def stage_response(family: str, pass_name: str, fc: float, q: float, gain: float, freq_hz: np.ndarray, sample_rho: float) -> np.ndarray:
+def stage_response(family: str, m: list[float], fc: float, q: float, comp: float, freq_hz: np.ndarray, sample_rho: float) -> np.ndarray:
     sr = max(sample_rho, 1e-300)
     ratio = min(max(fc / sr, 1e-12), 0.499999)
     w = np.tan(math.pi * np.minimum(freq_hz / sr, 0.499999))
     u = w / math.tan(math.pi * ratio)
-    if family == "pole":
-        m = _POLE_PASS.get(pass_name, _POLE_PASS["lp"])
-        return gain * (m[0] + m[1] / (1.0 + 1j * u))
-    if family == "svf":
-        m = _SVF_PASS.get(pass_name, _SVF_PASS["lp"])
+    if family == "pole" and len(m) >= 2:
+        return m[0] + m[1] / (1.0 + 1j * u)
+    if family == "svf" and len(m) >= 3:
         k_q = 1.0 / max(q, 1e-6)
         den = (1.0 - u * u) + 1j * k_q * u
-        return gain * (m[0] + m[1] * (1j * k_q * u) / den + m[2] / den)
-    if family == "ladder":
-        m = _LADDER_PASS.get(pass_name, _LADDER_PASS["lp24"])
+        return m[0] + m[1] * (1j * k_q * u) / den + m[2] / den
+    if family == "ladder" and len(m) >= 5:
         k_fb = 4.0 * min(max(q, 0.0), 0.999999)
         l1 = 1.0 / (1.0 + 1j * u)
-        n0 = 1.0 / (1.0 + k_fb * (l1 ** 4))
-        return gain * n0 * np.polyval(m[::-1], l1)
-    if family == "biquad":
-        m = _BIQUAD_PASS.get(pass_name, _BIQUAD_PASS["lp"])
+        n0 = (1.0 + comp * k_fb) / (1.0 + k_fb * (l1 ** 4))
+        return n0 * np.polyval(m[::-1], l1)
+    if family == "biquad" and len(m) >= 3:
         w0 = 2.0 * math.pi * ratio
         c = math.cos(w0)
         a = math.sin(w0) / (2.0 * max(q, 1e-6))
         inv = 1.0 / (1.0 + a)
         hi = 0.5 * (1.0 + c)
         lo = 0.5 * (1.0 - c)
-        b0 = gain * (m[0] * hi + m[1] * a + m[2] * lo) * inv
-        b1 = gain * (-m[0] * (1.0 + c) + m[2] * (1.0 - c)) * inv
-        b2 = gain * (m[0] * hi - m[1] * a + m[2] * lo) * inv
+        b0 = (m[0] * hi + m[1] * a + m[2] * lo) * inv
+        b1 = (-m[0] * (1.0 + c) + m[2] * (1.0 - c)) * inv
+        b2 = (m[0] * hi - m[1] * a + m[2] * lo) * inv
         a1 = (-2.0 * c) * inv
         a2 = (1.0 - a) * inv
         z = np.exp(-1j * 2.0 * math.pi * (freq_hz / sr))
         return (b0 + b1 * z + b2 * z * z) / (1.0 + a1 * z + a2 * z * z)
     return np.ones_like(freq_hz, dtype=complex)
-def filter_chain_db(flt_row: Record, freq_hz: np.ndarray, sample_rho: float) -> np.ndarray:
-    stages = filter_stages(flt_row)
+def filter_chain_db(stage_rows: list[Record], freq_hz: np.ndarray, sample_rho: float) -> np.ndarray:
+    stages = filter_stages(stage_rows)
     if not stages: return np.zeros_like(freq_hz, dtype=float)
     total = np.ones_like(freq_hz, dtype=complex)
     for group, is_parallel in stage_groups(stages):
         if is_parallel:
-            branch = sum(stage_response(f, p, fc, q, g, freq_hz, sample_rho) for f, p, fc, q, g, _ in group)
+            branch = sum(stage_response(f, m, fc, q, comp, freq_hz, sample_rho) for f, m, fc, q, comp, _ in group)
             total = total * branch
         else:
-            f, p, fc, q, g, _ = group[0]
-            total = total * stage_response(f, p, fc, q, g, freq_hz, sample_rho)
+            f, m, fc, q, comp, _ = group[0]
+            total = total * stage_response(f, m, fc, q, comp, freq_hz, sample_rho)
     return 10.0 * np.log10(np.maximum(np.abs(total) ** 2, 1e-300))
-def filter_summary(flt_row: Record | None) -> str:
-    if flt_row is None: return "-"
-    stages = filter_stages(flt_row)
+def pass_tag(m: list[float]) -> str:
+    return "[" + ",".join(f"{v:g}" for v in m) + "]"
+def filter_summary(stage_rows: list[Record]) -> str:
+    stages = filter_stages(stage_rows)
     if not stages: return "-"
     n = len(stages)
     groups: list[str] = []
     for group, is_parallel in stage_groups(stages):
-        if not is_parallel: groups.append(f"{group[0][0]}:{group[0][1]}")
+        if not is_parallel: groups.append(f"{group[0][0]}@{hz(group[0][2])}")
         else:
-            part = " + ".join(f"{f}:{p}" for f, p, *_ in group)
+            part = " + ".join(f"{f}@{hz(fc)}" for f, _, fc, *_ in group)
             groups.append(f"({part})" if (len(group) > 1 and n > len(group)) else part)
     return " → ".join(groups)
 def cross_quad_curve(stages: list[Record], offset: float, x: np.ndarray) -> np.ndarray:
@@ -275,7 +268,7 @@ def band_at_x(canvas: Any, recon: Reconstruct, k: int, stft: Stft, client_x: flo
     best_idx: int | None = None
     best_dist = math.inf
     for each in items:
-        center = real(each["band_center"])
+        center = real(each["centroid"])
         lo = center / SIXTH_OCTAVE
         hi = center * SIXTH_OCTAVE
         if lo <= freq <= hi: return int(real(each["band_index"]))
@@ -319,7 +312,7 @@ def draw_band_map(canvas: Any, recon: Reconstruct, k: int, chosen_band: int | No
         context.fillText(hz_text(tick), x + 3 * ratio, canvas.height - 2 * ratio)
     items = recon.band.get(k, [])
     if not items: return f"{hz(z0)} – {hz(z1)} · 0 bands"
-    powers = [real(each["band_power"]) for each in items]
+    powers = [real(each["power"]) for each in items]
     top_db = max(powers)
     draw_db_grid(context, top_db, FLOOR_DB, box, palette, ratio)
     broad_shape = spectrum_shape(stft, reals(report.part[k]["spectrum"]), FILTER_COLUMNS)
@@ -332,8 +325,8 @@ def draw_band_map(canvas: Any, recon: Reconstruct, k: int, chosen_band: int | No
     context.font = f"{9 * ratio}px {palette.font}"
     for each in items:
         b_idx = int(real(each["band_index"]))
-        center = real(each["band_center"])
-        pwr = real(each["band_power"])
+        center = real(each["centroid"])
+        pwr = real(each["power"])
         share = real(each["energy"])
         selected = chosen_band == b_idx
         lo = max(z0, center / SIXTH_OCTAVE)
@@ -367,8 +360,8 @@ def draw_band_map(canvas: Any, recon: Reconstruct, k: int, chosen_band: int | No
             tag = hz_text(center)
             tag_w = context.measureText(tag).width
             if tag_w <= bw: context.fillText(tag, x_bar + (bw - tag_w) / 2.0, max(y_bar - 2 * ratio, top + 10 * ratio))
-    lo_c = real(items[0]["band_center"])
-    hi_c = real(items[-1]["band_center"])
+    lo_c = real(items[0]["centroid"])
+    hi_c = real(items[-1]["centroid"])
     return f"{len(items)} bands · {hz(lo_c)} – {hz(hi_c)} · peak {top_db:.1f} dB"
 def draw_filter(canvas: Any, recon: Reconstruct, k: int, band_index: int | None, report: Component, stft: Stft, sample_rho: float, palette: Ink) -> str:
     context, ratio = fit(canvas)
@@ -387,7 +380,7 @@ def draw_filter(canvas: Any, recon: Reconstruct, k: int, band_index: int | None,
         context.fillText(hz_text(tick), x + 3 * ratio, canvas.height - 2 * ratio)
     band_row = find_band_row(recon, k, band_index)
     if band_row is not None:
-        center = real(band_row["band_center"])
+        center = real(band_row["centroid"])
         edge_lo = max(z0, center / SIXTH_OCTAVE)
         edge_hi = min(z1, center * SIXTH_OCTAVE)
         x_lo = left + log_fraction(edge_lo, z0, z1) * width
@@ -405,22 +398,23 @@ def draw_filter(canvas: Any, recon: Reconstruct, k: int, band_index: int | None,
         rho = sample_rho
     bars(context, ref, palette.bar, box, ratio)
     flt_row = recon.flt.get((k, band_index))
+    flt_stages = stages_for(recon, flt_row)
     if flt_row is None: return f"{hz(z0)} – {hz(z1)} · no filter"
     freq_grid = np.geomspace(z0, z1, CURVE_POINTS)
-    resp_db = filter_chain_db(flt_row, freq_grid, rho)
+    resp_db = filter_chain_db(flt_stages, freq_grid, rho)
     top_db = float(np.nanmax(resp_db)) if len(resp_db) else 0.0
     rel = np.clip((resp_db - top_db - FLOOR_DB) / -FLOOR_DB, 0.0, 1.0)
     px = left + np.linspace(0.0, 1.0, CURVE_POINTS) * width
     py = top + (1.0 - rel) * tall
     stroke_curve(context, px, py, palette.amber, 1.75 * ratio)
-    stage_fc = [fc for fc in reals(flt_row.get("stage_fc")) if z0 <= fc <= z1]
+    stage_fc = [fc for _, _, fc, *_ in filter_stages(flt_stages) if z0 <= fc <= z1]
     found_marks: list[Mark] = []
     if band_row is not None:
-        center = real(band_row["band_center"])
+        center = real(band_row["centroid"])
         found_marks.append(Mark(log_fraction(center, z0, z1), hz(center), True))
     for z in stage_fc[:MAX_POLE_MARKS]: found_marks.append(Mark(log_fraction(z, z0, z1), hz(z), False))
     marks(context, found_marks, (left, 0.0, width, top + tall), palette, ratio)
-    return f"{filter_summary(flt_row)} · {hz(z0)} – {hz(z1)}"
+    return f"{filter_summary(flt_stages)} · {hz(z0)} – {hz(z1)}"
 def draw_adsr(canvas: Any, recon: Reconstruct, k: int, band_index: int | None, stages: list[Record], stage_index: int | None, report: Component, atomization: Atomization, palette: Ink) -> str:
     context, ratio = fit(canvas)
     pad_top = 16 * ratio
@@ -488,7 +482,7 @@ def draw_adsr(canvas: Any, recon: Reconstruct, k: int, band_index: int | None, s
         s_rel = np.clip((sy - (top_db + floor_db)) / -floor_db, 0.0, 1.0)
         stroke_curve(context, left + (sx - t0) / span * width, top + (1.0 - s_rel) * tall, palette.bright, 2.5 * ratio)
     if adsr_row is not None:
-        bound_marks = [("on", real(adsr_row["bound_x0"]) + offset, False),("pk", real(adsr_row["bound_peak"]) + offset, True),("st", real(adsr_row["bound_sustain"]) + offset, False),("end", real(adsr_row["bound_x1"]) + offset, False),]
+        bound_marks = [("on", real(adsr_row["bound_x0"]) + offset, False),("pk", real(adsr_row["bound_peak_x"]) + offset, True),("st", real(adsr_row["bound_sustain"]) + offset, False),("end", real(adsr_row["bound_x1"]) + offset, False),]
         found = [Mark((t - t0) / span, label, strong) for label, t, strong in bound_marks]
         marks(context, found, (left, 0.0, width, top + tall), palette, ratio)
         return f"{len(stages)} stages · {t0:.0f} – {t1:.0f} ms"
@@ -579,28 +573,28 @@ def draw_stage_plot(canvas: Any, recon: Reconstruct, k: int, band_index: int | N
         context.fillStyle = col
         context.fillRect(to_px(kx) - dot / 2.0, to_py(ky) - dot / 2.0, dot, dot)
     return f"#{stage_index + 1} · {c0_x:.1f} – {c1_x:.1f} ms (Δ{dur:.1f} ms)"
-def filter_pairs(flt_row: Record | None, band_row: Record | None) -> list[tuple[str, str]]:
+def filter_pairs(stage_rows: list[Record], band_row: Record | None) -> list[tuple[str, str]]:
     pairs: list[tuple[str, str]] = []
     if band_row is not None:
-        center = real(band_row["band_center"])
+        center = real(band_row["centroid"])
         pairs.append(("center", hz(center)))
         pairs.append(("passband", f"{hz(center / SIXTH_OCTAVE)} – {hz(center * SIXTH_OCTAVE)}"))
-        pairs.append(("power", f"{real(band_row['band_power']):.1f} dB"))
+        pairs.append(("power", f"{real(band_row['power']):.1f} dB"))
         pairs.append(("energy share", f"{real(band_row['energy']) * 100.0:.1f} %"))
-    if flt_row is None:
+    if not stage_rows:
         pairs.append(("filter", "none"))
         return pairs
-    stages = filter_stages(flt_row)
+    stages = filter_stages(stage_rows)
     routing = "parallel" if (stages and all(s[5] for s in stages)) else ("mixed" if any(s[5] for s in stages) else "series")
     pairs.append(("routing", routing))
-    for idx, (fam, pas, fc, q, g, par) in enumerate(stages, 1):
+    for idx, (fam, m, fc, q, _comp, par) in enumerate(stages, 1):
         tag = " // " if par else " "
-        pairs.append((f"stage {idx}", f"{fam}:{pas}{tag}@ {hz(fc)} q={q:.2f} g={g:.2f}"))
+        pairs.append((f"stage {idx}", f"{fam}{pass_tag(m)}{tag}@ {hz(fc)} q={q:.2f}"))
     return pairs
 def adsr_pairs(adsr_row: Record | None, stages: list[Record]) -> list[tuple[str, str]]:
     if adsr_row is None: return [("adsr", "none")]
     offset = real(adsr_row["offset"])
-    pairs = [("stages", str(len(stages))), ("variance", signif(real(adsr_row["variance"]))), ("onset", ms(real(adsr_row["bound_x0"]) + offset)), ("peak", ms(real(adsr_row["bound_peak"]) + offset)), ("sustain", ms(real(adsr_row["bound_sustain"]) + offset)), ("end", ms(real(adsr_row["bound_x1"]) + offset)), ("end level", f"{real(adsr_row['bound_y1']):.1f} dB"), ("center", ms(real(adsr_row["bound_center"]) + offset)), ("energy", f"{real(adsr_row['bound_energy']) * 100.0:.1f} %"),]
+    pairs = [("stages", str(len(stages))), ("variance", signif(real(adsr_row["variance"]))), ("onset", ms(real(adsr_row["bound_x0"]) + offset)), ("peak", ms(real(adsr_row["bound_peak_x"]) + offset)), ("peak level", f"{real(adsr_row['bound_peak_y']):.1f} dB"), ("sustain", ms(real(adsr_row["bound_sustain"]) + offset)), ("end", ms(real(adsr_row["bound_x1"]) + offset)), ("end level", f"{real(adsr_row['bound_y1']):.1f} dB"), ("center", ms(real(adsr_row["bound_center"]) + offset)),]
     if adsr_row.get("drift_sigma") is not None and real(adsr_row["drift_sigma"]) > 0.0:
         pairs.append(("drift τ", ms(real(adsr_row["drift_tau"]))))
         pairs.append(("drift σ", f"{real(adsr_row['drift_sigma']):.2f} dB"))
@@ -621,7 +615,6 @@ def render_stage_facts(container: Any, stages: list[Record], stage_index: int | 
     c1_s = real(s["stage_level_c1_slope"])
     knots = [("stage", f"#{stage_index + 1} / {len(stages)}"),("duration", f"{c1_x - c0_x:.2f} ms"),("Δ level", f"{c1_y - c0_y:+.2f} dB"),("c0 start", f"{c0_x:.1f} ms · {c0_y:.1f} dB"),("c0 slope", f"{c0_s:+.4g} dB/ms"),("c cross", f"{c_x:.1f} ms · {c_y:.1f} dB"),("c slope", f"{c_s:+.4g} dB/ms"),("c1 end", f"{c1_x:.1f} ms · {c1_y:.1f} dB"),("c1 slope", f"{c1_s:+.4g} dB/ms"),]
     quads = [("qc0 span", f"{c_x - c0_x:.2f} ms"),("qc0 a (u²)", f"{real(s['stage_level_qc0_a']):+.4g}"),("qc0 b (u)", f"{real(s['stage_level_qc0_b']):+.4g}"),("qc0 c", f"{real(s['stage_level_qc0_c']):+.2f} dB"),("qc1 span", f"{c1_x - c_x:.2f} ms"),("qc1 a (u²)", f"{real(s['stage_level_qc1_a']):+.4g}"),("qc1 b (u)", f"{real(s['stage_level_qc1_b']):+.4g}"),("qc1 c", f"{real(s['stage_level_qc1_c']):+.2f} dB"),]
-    if s.get("stage_pitch_c0_y") is not None: quads.append(("pitch", f"{hz(real(s['stage_pitch_c0_y']))} → {hz(real(s['stage_pitch_c1_y']))}"))
     container.replaceChildren( section("knots", "c0 · c · c1", knots), section("quadratics", "qc0 · qc1", quads),)
 def render_stage_table(container: Any, adsr_id: int | None, stages: list[Record], stage_index: int | None, offset: float) -> None:
     key = "" if adsr_id is None else f"{adsr_id}:{len(stages)}"
@@ -688,7 +681,7 @@ def render_bands(container: Any, recon: Reconstruct, report: Component, k: int, 
     broad_active = chosen_band is None
     broad_flt = recon.flt.get((k, None))
     broad_adsr = recon.adsr.get((k, None))
-    broad_poles = filter_summary(broad_flt)
+    broad_poles = filter_summary(stages_for(recon, broad_flt))
     broad_span = (f"{real(broad_adsr['bound_x1']) - real(broad_adsr['bound_x0']):.0f} ms" if broad_adsr else "-")
     broad_row = js.document.createElement("button")
     broad_row.type = "button"
@@ -702,18 +695,18 @@ def render_bands(container: Any, recon: Reconstruct, report: Component, k: int, 
     container.append(broad_row)
     for each in recon.band.get(k, []):
         b_idx = int(real(each["band_index"]))
-        center = real(each["band_center"])
+        center = real(each["centroid"])
         active = chosen_band == b_idx
         flt_row = recon.flt.get((k, b_idx))
         adsr_row = recon.adsr.get((k, b_idx))
-        p_ord = filter_summary(flt_row)
+        p_ord = filter_summary(stages_for(recon, flt_row))
         span_text = (f"{real(adsr_row['bound_x1']) - real(adsr_row['bound_x0']):.0f} ms" if adsr_row else "-")
         row = js.document.createElement("button")
         row.type = "button"
         row.className = "row recon-band-grid active" if active else "row recon-band-grid"
         row.dataset.band = str(b_idx)
         color = palette.amber if active else palette.bar
-        row.append( text_span(f"b{b_idx}", "k"), text_span(hz(center)), text_span(f"{hz(center / SIXTH_OCTAVE)} – {hz(center * SIXTH_OCTAVE)}"), text_span(f"{real(each['band_power']):.1f} dB"), share_cell(real(each["energy"])), text_span(p_ord), text_span(span_text), spark(activation_spark(reals(each["activation"]), SPARK_COLUMNS), color),)
+        row.append( text_span(f"b{b_idx}", "k"), text_span(hz(center)), text_span(f"{hz(center / SIXTH_OCTAVE)} – {hz(center * SIXTH_OCTAVE)}"), text_span(f"{real(each['power']):.1f} dB"), share_cell(real(each["energy"])), text_span(p_ord), text_span(span_text), spark(activation_spark(reals(each["activation"]), SPARK_COLUMNS), color),)
         container.append(row)
 def clear() -> None:
     js.document.getElementById("recon-key").textContent = ""
@@ -772,8 +765,8 @@ def render(recon: Reconstruct | None, report: Component | None, atomization: Ato
     title = js.document.getElementById("recon-detail-title")
     sub = js.document.getElementById("recon-detail-sub")
     if band_row is not None:
-        title.textContent = f"k{k} · b{band_index} · {hz(real(band_row['band_center']))}"
-        sub.textContent = f"{real(band_row['band_power']):.1f} dB · {real(band_row['energy']) * 100.0:.1f}% share"
+        title.textContent = f"k{k} · b{band_index} · {hz(real(band_row['centroid']))}"
+        sub.textContent = f"{real(band_row['power']):.1f} dB · {real(band_row['energy']) * 100.0:.1f}% share"
     else:
         title.textContent = f"k{k} · broadband"
         sub.textContent = f"{len(bands_k)} third-octave bands"
@@ -781,7 +774,7 @@ def render(recon: Reconstruct | None, report: Component | None, atomization: Ato
     js.document.getElementById("recon-filter-range").textContent = flt_range
     adsr_range = draw_adsr(js.document.getElementById("recon-adsr"), recon, k, band_index, stages, active_stage, report, atomization, palette)
     js.document.getElementById("recon-adsr-range").textContent = adsr_range
-    js.document.getElementById("recon-sections").replaceChildren( section("filter", "pole-zero", filter_pairs(flt_row, band_row)), section("adsr", "contour", adsr_pairs(adsr_row, stages)),)
+    js.document.getElementById("recon-sections").replaceChildren( section("filter", "pole-zero", filter_pairs(stages_for(recon, flt_row), band_row)), section("adsr", "contour", adsr_pairs(adsr_row, stages)),)
     js.document.getElementById("recon-stage-count").textContent = (f"{len(stages)} stages in db" if stages else "loading…" if adsr_id is not None else "none")
     js.document.getElementById("prev-stage").disabled = not stages
     js.document.getElementById("next-stage").disabled = not stages

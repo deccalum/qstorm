@@ -37,6 +37,16 @@ struct Pass {
 };
 
 template <std::size_t N, std::floating_point T>
+constexpr std::array<T, N> to_column(const Pass<N, T>& p) {
+  return p.m;
+}
+
+template <std::size_t N, std::floating_point T>
+constexpr Pass<N, T> from_column(const std::array<T, N>& m, std::type_identity<Pass<N, T>>) {
+  return {m};
+}
+
+template <std::size_t N, std::floating_point T>
 constexpr Pass<N, T> morph(const Pass<N, T>& a, const Pass<N, T>& b, std::type_identity_t<T> t) {
   const T    u = std::clamp(t, T{0}, T{1});
   Pass<N, T> pass{};
@@ -105,6 +115,24 @@ struct Coeff {
     const complex<T> h_lp = G * (T{1} + z1) / (T{1} - (T{1} - T{2} * G) * z1);
     return pass[0] + pass[1] * h_lp;
   }
+
+  T mag2(T w_tan) const {
+    const T g = G / (T{1} - G);
+    if (w_tan <= g) {
+      const T u   = w_tan / g;
+      const T u2  = u * u;
+      const T re  = (pass[0] + pass[1]) + pass[0] * u2;
+      const T im  = -pass[1] * u;
+      const T den = T{1} + u2;
+      return (re * re + im * im) / (den * den);
+    }
+    const T v   = g / w_tan;
+    const T v2  = v * v;
+    const T re  = pass[0] + (pass[0] + pass[1]) * v2;
+    const T im  = -pass[1] * v;
+    const T den = T{1} + v2;
+    return (re * re + im * im) / (den * den);
+  }
 };
 
 template <std::floating_point T = double>
@@ -164,6 +192,25 @@ struct Coeff {
     const complex<T> h_bp = (g * cp * dm) / den;
     const complex<T> h_lp = (g * g * cp * cp) / den;
     return pass[0] + pass[1] * (k * h_bp) + pass[2] * h_lp;
+  }
+
+  T mag2(T w_tan) const {
+    const T g = a2 / a1;
+    if (w_tan <= g) {
+      const T u  = w_tan / g;
+      const T d  = T{1} - u * u;
+      const T ku = k * u;
+      const T re = pass[0] * d + pass[2];
+      const T im = (pass[0] + pass[1]) * ku;
+      return (re * re + im * im) / (d * d + ku * ku);
+    }
+    const T v  = g / w_tan;
+    const T v2 = v * v;
+    const T d  = v2 - T{1};
+    const T kv = k * v;
+    const T re = pass[0] * d + pass[2] * v2;
+    const T im = (pass[0] + pass[1]) * kv;
+    return (re * re + im * im) / (d * d + kv * kv);
   }
 };
 
@@ -256,6 +303,43 @@ struct Coeff {
     }
     return out;
   }
+
+  T mag2(T w_tan) const
+    requires(N == 4)
+  {
+    const T g  = G / (T{1} - G);
+    const T sc = T{1} + comp * k;
+    if (w_tan <= g) {
+      const T u   = w_tan / g;
+      const T u2  = u * u;
+      const T u3  = u2 * u;
+      const T u4  = u2 * u2;
+      const T r4r = T{1} - T{6} * u2 + u4;
+      const T r4i = T{4} * u - T{4} * u3;
+      const T r3r = T{1} - T{3} * u2;
+      const T r3i = T{3} * u - u3;
+      const T r2r = T{1} - u2;
+      const T r2i = T{2} * u;
+      const T nr  = pass[0] * r4r + pass[1] * r3r + pass[2] * r2r + pass[3] + pass[4];
+      const T ni  = pass[0] * r4i + pass[1] * r3i + pass[2] * r2i + pass[3] * u;
+      const T dr  = r4r + k;
+      return (sc * sc) * (nr * nr + ni * ni) / (dr * dr + r4i * r4i);
+    }
+    const T v   = g / w_tan;
+    const T v2  = v * v;
+    const T v3  = v2 * v;
+    const T v4  = v2 * v2;
+    const T r4r = v4 - T{6} * v2 + T{1};
+    const T r4i = T{4} * v3 - T{4} * v;
+    const T r3r = v4 - T{3} * v2;
+    const T r3i = T{3} * v3 - v;
+    const T r2r = v4 - v2;
+    const T r2i = T{2} * v3;
+    const T nr  = pass[0] * r4r + pass[1] * r3r + pass[2] * r2r + pass[3] * v4 + pass[4] * v4;
+    const T ni  = pass[0] * r4i + pass[1] * r3i + pass[2] * r2i + pass[3] * v3;
+    const T dr  = r4r + k * v4;
+    return (sc * sc) * (nr * nr + ni * ni) / (dr * dr + r4i * r4i);
+  }
 };
 
 template <std::size_t N = 4, std::floating_point T = double>
@@ -306,6 +390,18 @@ struct State {
 };
 
 template <std::floating_point T = double>
+struct Mag2Poly {
+  T n0{}, n1{}, n2{};
+  T d0{}, d1{}, d2{};
+
+  T eval(T phi) const {
+    const T num = n0 + phi * (n1 + phi * n2);
+    const T den = d0 + phi * (d1 + phi * d2);
+    return std::max(T{0}, num) / den;
+  }
+};
+
+template <std::floating_point T = double>
 struct Coeff {
   T b0{1}, b1{}, b2{}, a1{}, a2{};
 
@@ -322,6 +418,21 @@ struct Coeff {
     const complex<T> z2 = z1 * z1;
     return (b0 + b1 * z1 + b2 * z2) / (T{1} + a1 * z1 + a2 * z2);
   }
+
+  Mag2Poly<T> mag2_poly() const {
+    const T sb = b0 + b1 + b2;
+    const T sa = T{1} + a1 + a2;
+    return {
+      sb * sb,
+      -T{4} * (b0 * b1 + T{4} * b0 * b2 + b1 * b2),
+      T{16} * b0 * b2,
+      sa * sa,
+      -T{4} * (a1 + T{4} * a2 + a1 * a2),
+      T{16} * a2,
+    };
+  }
+
+  T mag2(T phi) const { return mag2_poly().eval(phi); }
 };
 
 template <std::floating_point T = double>
@@ -825,11 +936,56 @@ inline constexpr Spec<T> allpass(T g, T delay) {
 }
 
 template <std::floating_point T = double>
+inline T butterworth_q(std::size_t order, std::size_t stage) {
+  const T n = order;
+  const T k = stage;
+  return T{0.5} / std::sin((T{2} * k + T{1}) * k::pi_v<T> / (T{2} * n));
+}
+
+template <std::floating_point T = double>
+inline T butterworth_band_mag2(T g_lo, T g_hi, std::size_t order, T w_tan) {
+  if (order == 0) return T{1};
+  T hp = T{0};
+  if (w_tan <= g_lo) {
+    const T u2 = (w_tan / g_lo) * (w_tan / g_lo);
+    T       p  = T{1};
+    for (std::size_t k = 0; k < order; ++k) p *= u2;
+    hp = p / (T{1} + p);
+  }
+  else {
+    const T v2 = (g_lo / w_tan) * (g_lo / w_tan);
+    T       p  = T{1};
+    for (std::size_t k = 0; k < order; ++k) p *= v2;
+    hp = T{1} / (T{1} + p);
+  }
+
+  T lp = T{0};
+  if (w_tan <= g_hi) {
+    const T u2 = (w_tan / g_hi) * (w_tan / g_hi);
+    T       p  = T{1};
+    for (std::size_t k = 0; k < order; ++k) p *= u2;
+    lp = T{1} / (T{1} + p);
+  }
+  else {
+    const T v2 = (g_hi / w_tan) * (g_hi / w_tan);
+    T       p  = T{1};
+    for (std::size_t k = 0; k < order; ++k) p *= v2;
+    lp = p / (T{1} + p);
+  }
+  return hp * lp;
+}
+
+template <std::floating_point T = double>
 using Variant = std::variant<Filter<vec<pole::Spec<T>>, T>, Filter<vec<svf::Spec<T>>, T>,
                              Filter<vec<ladder::Spec<4, T>>, T>, Filter<vec<biquad::Spec<T>>, T>,
                              Filter<vec<comb::Spec<T>>, T>, Filter<iir::Spec<T>, T>,
                              Filter<iir::PoleZero<T>, T>, Filter<lattice::Spec<T>, T>,
                              Filter<fir::Sinc<T>, T>, Filter<fir::Kernel<T>, T>>;
+
+template <std::floating_point T = double>
+using SpecVariant = std::variant<pole::Spec<T>, svf::Spec<T>, ladder::Spec<4, T>, biquad::Spec<T>,
+                                 comb::Spec<T>, iir::Spec<T>, iir::PoleZero<T>, lattice::Spec<T>,
+                                 fir::Sinc<T>, fir::Kernel<T>>;
 }
 
 // ********************************************************
@@ -872,19 +1028,19 @@ struct Filter {
   using ST = std::span<T>;
   using CT = std::span<std::complex<T>>;
 
-  ST a()      { if constexpr (std::same_as<Spec, filter::iir::Spec<T>>)     return spec.a;       return {};      }
-  ST b()      { if constexpr (std::same_as<Spec, filter::iir::Spec<T>>)     return spec.b;       return {};      }
-  CT pole()   { if constexpr (std::same_as<Spec, filter::iir::PoleZero<T>>) return spec.pole;    return {};      }
-  CT zero()   { if constexpr (std::same_as<Spec, filter::iir::PoleZero<T>>) return spec.zero;    return {};      }
-  T* gain()   { if constexpr (std::same_as<Spec, filter::iir::PoleZero<T>>) return &spec.gain;   return nullptr; }
-  ST k()      { if constexpr (std::same_as<Spec, filter::lattice::Spec<T>>) return spec.k;       return {};      }
-  ST v()      { if constexpr (std::same_as<Spec, filter::lattice::Spec<T>>) return spec.v;       return {};      }
-  T* lambda() { if constexpr (std::same_as<Spec, filter::lattice::Spec<T>>) return &spec.lambda; return nullptr; }
-  T* dur()    { if constexpr (std::same_as<Spec, filter::fir::Sinc<T>>)     return &spec.duration; return nullptr; }
-  ST h()      { if constexpr (std::same_as<Spec, filter::fir::Kernel<T>>)   return spec.h;       return {};      }
+  ST a()      { if constexpr (std::same_as<Spec, filter::iir::    Spec<T>>) return spec.a;         return {};      }
+  ST b()      { if constexpr (std::same_as<Spec, filter::iir::    Spec<T>>) return spec.b;         return {};      }
+  CT pole()   { if constexpr (std::same_as<Spec, filter::iir::PoleZero<T>>) return spec.pole;      return {};      }
+  CT zero()   { if constexpr (std::same_as<Spec, filter::iir::PoleZero<T>>) return spec.zero;      return {};      }
+  T* gain()   { if constexpr (std::same_as<Spec, filter::iir::PoleZero<T>>) return &spec.gain;     return nullptr; }
+  ST k()      { if constexpr (std::same_as<Spec, filter::lattice::Spec<T>>) return spec.k;         return {};      }
+  ST v()      { if constexpr (std::same_as<Spec, filter::lattice::Spec<T>>) return spec.v;         return {};      }
+  T* lambda() { if constexpr (std::same_as<Spec, filter::lattice::Spec<T>>) return &spec.lambda;   return nullptr; }
+  T* dur()    { if constexpr (std::same_as<Spec, filter::fir::    Sinc<T>>) return &spec.duration; return nullptr; }
+  ST h()      { if constexpr (std::same_as<Spec, filter::fir::  Kernel<T>>) return spec.h;         return {};      }
 
-  ST   pass(std::size_t i = 0) { if constexpr (std::same_as<Spec, filter::fir::Sinc<T>>) return i == 0 ? std::span<T>{spec.pass.m} : std::span<T>{}; return {};}
-  T          step(T x)          { return coeff.step(state, x); }
+  ST         pass(std::size_t i = 0)     { if constexpr (std::same_as<Spec, filter::fir::Sinc<T>>) return i == 0 ? std::span<T>{spec.pass.m} : std::span<T>{}; return {};}
+  T          step(T x)                   { return coeff.step(state, x); }
   void       step_buffer(std::span<T> b) { for (T& x : b) x = coeff.step(state, x);}
   void       reset()                     { state.clear(); }
   complex<T> response(T f, T rho) const  { return coeff.response(f, rho); }
@@ -1089,4 +1245,101 @@ struct Filter<void, T> {
   void       step_buffer(std::span<T> b) { std::visit(Buffer{b}, variant); }
   complex<T> response(T f, T rho) const { return std::visit(Response{f, rho, parallel}, variant); }
 };
+
+namespace filter {
+template <std::floating_point T = double>
+vec<Filter<void, T>> butterworth_lp(T fc, std::size_t order = 4) {
+  vec<Filter<void, T>> chain;
+  if (order % 2 == 1) {
+    Filter<vec<pole::Spec<T>>, T> p{};
+    p.spec.push_back(pole::Spec<T>{fc, pole::lp});
+    chain.emplace_back(std::move(p));
+  }
+  const std::size_t n_stage = order / 2;
+  if (n_stage > 0) {
+    Filter<vec<svf::Spec<T>>, T> flt{};
+    flt.spec.reserve(n_stage);
+    for (std::size_t k = 0; k < n_stage; ++k)
+      flt.spec.push_back(svf::Spec<T>{fc, butterworth_q<T>(order, k), svf::lp});
+    chain.emplace_back(std::move(flt));
+  }
+  return chain;
+}
+
+template <std::floating_point T = double>
+vec<Filter<void, T>> butterworth_band(T fc_lo, T fc_hi, std::size_t order = 4) {
+  vec<Filter<void, T>> chain;
+  if (order % 2 == 1) {
+    Filter<vec<pole::Spec<T>>, T> p{};
+    p.spec.reserve(2);
+    p.spec.push_back(pole::Spec<T>{fc_lo, pole::hp});
+    p.spec.push_back(pole::Spec<T>{fc_hi, pole::lp});
+    chain.emplace_back(std::move(p));
+  }
+  const std::size_t n_stage = order / 2;
+  if (n_stage > 0) {
+    Filter<vec<svf::Spec<T>>, T> flt{};
+    flt.spec.reserve(2 * n_stage);
+    for (std::size_t k = 0; k < n_stage; ++k)
+      flt.spec.push_back(svf::Spec<T>{fc_lo, butterworth_q<T>(order, k), svf::hp});
+    for (std::size_t k = 0; k < n_stage; ++k)
+      flt.spec.push_back(svf::Spec<T>{fc_hi, butterworth_q<T>(order, k), svf::lp});
+    chain.emplace_back(std::move(flt));
+  }
+  return chain;
+}
+
+template <typename S, std::floating_point T>
+void append_filter_specs(const Filter<S, T>& flt, vec<SpecVariant<T>>& out) {
+  out.emplace_back(flt.spec);
+}
+
+template <typename S, std::floating_point T>
+void append_filter_specs(const Filter<vec<S>, T>& flt, vec<SpecVariant<T>>& out) {
+  for (const S& each : flt.spec) out.emplace_back(each);
+}
+
+template <std::size_t I = 0, std::floating_point T = double>
+void collect_spec_stages(const Variant<T>& variant, vec<SpecVariant<T>>& out) {
+  if constexpr (I + 1 < std::variant_size_v<Variant<T>>) {
+    if (variant.index() != I) {
+      collect_spec_stages<I + 1, T>(variant, out);
+      return;
+    }
+  }
+  append_filter_specs(std::get<I>(variant), out);
+}
+
+template <std::floating_point T = double>
+vec<SpecVariant<T>> spec_stages(const Filter<void, T>& flt) {
+  vec<SpecVariant<T>> out;
+  collect_spec_stages<0, T>(flt.variant, out);
+  return out;
+}
+
+template <typename S, std::floating_point T>
+Filter<void, T> build_filter_from_spec(const S& spec, bool parallel) {
+  if constexpr (std::same_as<S, pole::Spec<T>> || std::same_as<S, svf::Spec<T>>
+                || std::same_as<S, ladder::Spec<4, T>> || std::same_as<S, biquad::Spec<T>>
+                || std::same_as<S, comb::Spec<T>>) {
+    Filter<vec<S>, T> flt{};
+    flt.spec.push_back(spec);
+    return Filter<void, T>{std::move(flt), parallel};
+  }
+  else {
+    Filter<S, T> flt{};
+    flt.spec = spec;
+    return Filter<void, T>{std::move(flt), parallel};
+  }
+}
+
+template <std::size_t I = 0, std::floating_point T = double>
+Filter<void, T> from_spec(const SpecVariant<T>& spec, bool parallel = false) {
+  if constexpr (I + 1 < std::variant_size_v<SpecVariant<T>>) {
+    if (spec.index() != I) return from_spec<I + 1, T>(spec, parallel);
+  }
+  return build_filter_from_spec<std::variant_alternative_t<I, SpecVariant<T>>, T>(
+    std::get<I>(spec), parallel);
+}
+}
 }

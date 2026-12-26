@@ -12,7 +12,7 @@
 
 namespace qstorm::algorithm {
 struct Drift {
-  vec<k::pt<>> point;
+  vec<pt<>>    point;
   Distribution deviation;
   double       wander;
 };
@@ -34,13 +34,13 @@ Drift drift(const Signal<Y>& spc, double smooth, double tolerance) {
   const vec    fidelity = dist::fidelity_all(family, span, dist::Fidelity::kolmogorov_smirnov);
   const double wander   = lag_one_autocorr(deviation);
   const vec    x_vertex = macro_point(spc, smooth, tolerance);
-  vec<k::pt<>> pt;
-  for (double x : x_vertex) pt.push_back(k::pt<>{x, spc[ms{x}]});
+  vec<pt<>>    drift;
+  for (double x : x_vertex) drift.push_back(pt<>{x, spc[ms{x}]});
 
-  return Drift{pt, family[argmax(fidelity)], wander};
+  return Drift{drift, family[argmax(fidelity)], wander};
 }
 
-inline k::pt<> residual_ou(std::span<const double> residual, double step) {
+inline pt<> residual_ou(std::span<const double> residual, double step) {
   if (residual.size() < 2) return {0.0, 0.0};
   const double var   = variance(residual, std::identity{}, 0);
   const double sigma = var > 0.0 ? std::sqrt(var) : 0.0;

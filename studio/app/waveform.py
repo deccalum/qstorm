@@ -288,7 +288,7 @@ class Wave(Surface):
         nearest = None
         distance = HIT_PX*self.ratio
         for window in windows:
-            for field, ms in enumerate(roots.ms(roots.row[window])):
+            for field, ms in roots.ms_fields(roots.row[window]):
                 gap = abs(self.x(ms) - pointer)
                 if gap > distance: continue
                 nearest = Marker(window, field)
@@ -485,24 +485,25 @@ class Wave(Surface):
         roots = scene.roots
         if roots is None: return
         context = self.context
-        name = roots.ms_name()
         line = (LABEL_PX+2)*self.ratio
         context.font = f"{LABEL_PX*self.ratio}px {self.palette.font}"
         context.textBaseline = "top"
         for index, row in enumerate(roots.row):
             chosen = index == scene.window
-            place = [round(self.x(ms)) for ms in roots.ms(row)]
-            label = [name[field].removesuffix("_x") for field in range(len(place))]
+            times = roots.ms_fields(row)
+            place = [round(self.x(ms)) for _, ms in times]
+            label = [roots.column[field].name.removesuffix("_x") for field, _ in times]
             width = [context.measureText(each).width for each in label]
             stack = rows([(x + 4*self.ratio, x + 4*self.ratio + w) for x, w in zip(place, width)], 4*self.ratio)
-            for field, x in enumerate(place):
+            for i, (field, _) in enumerate(times):
+                x = place[i]
                 active = chosen and field == scene.field
-                strong = chosen and label[field] == "domain_peak"
+                strong = chosen and label[i] == "peak"
                 context.fillStyle = self.palette.field if active else self.palette.strong if strong else self.palette.marker
                 context.fillRect(x, 0, self.ratio, self.canvas.height)
                 if not chosen: continue
                 context.fillStyle = self.palette.field if active else self.palette.label if strong else self.palette.text
-                context.fillText(label[field], x + 4*self.ratio, 3*self.ratio + stack[field]*line)
+                context.fillText(label[i], x + 4*self.ratio, 3*self.ratio + stack[i]*line)
     def play(self, scene: Scene) -> None:
         if scene.playhead is None: return
         context = self.context

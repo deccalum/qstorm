@@ -1,7 +1,7 @@
 from __future__ import annotations
 import json
 from pyodide.http import pyfetch # pyright: ignore[reportMissingImports]
-from library import Setting, Table
+from library import Table
 
 Argument = str | int | float
 async def post(path: str, body: object) -> bytes:
@@ -9,15 +9,9 @@ async def post(path: str, body: object) -> bytes:
     return await response.bytes()
 async def cli(verb: str, *argument: Argument) -> bytes:
     return await post(f"/cli/{verb}", list(argument))
-async def setting(table: str) -> dict[str, Setting]:
-    raw = await post("/setting", {"table": table})
-    found = {}
-    for row in json.loads(raw): found[row["column"]] = Setting(row["code"], row["token"])
-    return found
 async def read(table: str, *parent: Argument) -> Table:
     raw = await cli("read_table", table, *parent)
-    shown = await setting(table)
-    return Table.parse(raw, shown)
+    return Table.parse(raw, table)
 async def waveform(source_id: int, x0: float, x1: float, width: int) -> bytes:
     decoded = await read("decoded", source_id)
     if not decoded.row: await cli("decode_source", source_id)
@@ -33,14 +27,10 @@ async def stft(extraction: int, index: int) -> bytes:
     return await cli("render_window", extraction, index)
 async def play(audio: int, offset: float, pos: float) -> None:
     await post("/play/play_audio", [audio, offset, pos])
-async def voice(atomization: int, component: int, mid_ch: int, pos: float) -> None:
-    await post("/play/voice_atom_set", [atomization, component, mid_ch, pos])
-async def play_batch_pos(atomization: int, shape: str, pos: float) -> None:
-    await post("/play/play_batch_pos", [atomization, shape, pos])
+async def play_batch_pos(atomization: int, pos: float) -> None:
+    await post("/play/synth_batch", [atomization, pos])
 async def reconstruct(atomization: int, ard_id: int) -> None:
     await cli("reconstruct", atomization, ard_id)
-async def render_component_batch(atomization: int, shape: str) -> bytes:
-    return await cli("render_atom_batch", atomization, shape)
 async def render_component_list(atomization: int, width: int) -> bytes:
     return await cli("render_atom_list", atomization, width)
 async def mixer(master: int, channel: list[int], mono: bool) -> None:

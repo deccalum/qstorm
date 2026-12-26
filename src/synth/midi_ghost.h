@@ -53,6 +53,22 @@ inline void push_note_gate(vec<Event>& dst, ms on, ms off, std::uint8_t note, st
   dst.push_back(note_off(off, note, ch, 0));
 }
 
+inline void push_slot_gate(vec<Event>& dst, std::size_t slot, ms on, ms off,
+                           std::uint8_t vel = 127) {
+  const std::uint8_t group = (slot >> 11) & 0x0Fu;
+  const std::uint8_t ch    = (slot >> 7) & 0x0Fu;
+  const std::uint8_t note  = slot & 0x7Fu;
+  const ms           t_off = off < on ? on : off;
+  if (group == 0) {
+    push_note_gate(dst, on, t_off, note, ch, vel);
+  }
+  else {
+    const std::uint16_t vel16 = vel == 127 ? 0xFFFFu : vel * 516u;
+    dst.push_back(note_on_v2(on, note, group, ch, vel16));
+    dst.push_back(note_off_v2(t_off, note, group, ch, 0));
+  }
+}
+
 inline vec<Event>
 single_note(std::uint8_t note, ms on, ms off, std::uint8_t ch = 0, std::uint8_t vel = 127) {
   return {note_on(on, note, ch, vel), note_off(off, note, ch, 0)};

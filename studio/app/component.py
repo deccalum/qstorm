@@ -94,8 +94,7 @@ def members(sets: dict[int, int]) -> dict[int, list[int]]:
     return {owner: sorted(each) for owner, each in found.items() if len(each) > 1}
 def summary(report: Component, stft: Stft, palette: Ink) -> None:
     run = report.run
-    share = sum(real(report.part[k]["adsr_energy"]) for k in report.order)
-    definitions(js.document.getElementById("run"), [("iterations", str(int(real(run["iteration"])))), ("divergence", signif(real(run["divergence"]))), ("components", f"{len(report.order)} of {int(real(run['factor_K']))}"), ("share", f"{share*100:.1f} %")],)
+    definitions(js.document.getElementById("run"), [("iterations", str(int(real(run["iteration"])))), ("divergence", signif(real(run["divergence"]))), ("components", f"{len(report.order)} of {int(real(run['factor_K']))}")],)
     trace = np.asarray(run["trace"], float)
     level = np.log10(peaks(trace, min(TRACE_COLUMNS, len(trace))))
     y0 = float(level.min())
@@ -154,6 +153,7 @@ def components(container: Any, report: Component, stft: Stft, chosen: int | None
     head.append(spacer, grid)
     container.append(head)
     floor = real(report.run["floor"])
+    tot_lam = sum(real(report.part[k]["lambda"]) for k in report.order) or 1.0
     for k in report.order:
         each = report.part[k]
         active = k == chosen
@@ -171,7 +171,7 @@ def components(container: Any, report: Component, stft: Stft, chosen: int | None
         row.type = "button"
         row.className = "row component-grid"
         row.dataset.component = str(k)
-        row.append(text_span(f"k{k}", "k"), text_span(f"{real(each['lambda']) / floor:.1f}"), text_span(text(each["spectral_peak_x"], hz)), text_span(text(each["adsr_x0"], ms)), text_span(text(each["adsr_sustain"], ms)), text_span(f"{real(each['adsr_energy'])*100:.1f}%"), text_span("+" + signif(real(each["divergence"]))), text_span(set_label(report, k), "set"), spark(spectrum_shape(stft, reals(each["spectrum"]), SPARK_COLUMNS), color), spark(activation_shape(reals(each["activation"]), SPARK_COLUMNS), color),)
+        row.append(text_span(f"k{k}", "k"), text_span(f"{real(each['lambda']) / floor:.1f}"), text_span(text(each["spectral_peak_x"], hz)), text_span(text(each["adsr_x0"], ms)), text_span(text(each["adsr_sustain"], ms)), text_span(f"{real(each['lambda']) / tot_lam*100:.1f}%"), text_span("+" + signif(real(each["divergence"]))), text_span(set_label(report, k), "set"), spark(spectrum_shape(stft, reals(each["spectrum"]), SPARK_COLUMNS), color), spark(activation_shape(reals(each["activation"]), SPARK_COLUMNS), color),)
         line.append(play, row)
         container.append(line)
 def basis(report: Component, group: list[int], index: int, name: str) -> str:
@@ -197,7 +197,8 @@ def groups(container: Any, report: Component, chosen: int | None) -> None:
             chips = js.document.createElement("div")
             chips.className = "chips"
             for k in group: chips.append(chip(k, text(report.part[k]["spectral_peak_x"], hz), chosen))
-            share = sum(real(report.part[k]["adsr_energy"]) for k in group)
+            tot_lam = sum(real(report.part[k]["lambda"]) for k in report.order) or 1.0
+            share = sum(real(report.part[k]["lambda"]) for k in group) / tot_lam
             row.append(text_span(f"{kind}{owner}", "label"), chips, text_span(basis(report, group, index, name), "basis"), text_span(f"{share*100:.1f}%", "share"),)
             container.append(row)
 def section(title: str, unit: str, pair: list[tuple[str, str]]) -> Any:
@@ -236,17 +237,16 @@ def detail(report: Component, k: int | None, atomization: Atomization, stft: Stf
     title.textContent = f"component {k}"
     sub.textContent = f"λ / floor {real(each['lambda']) / floor:.1f} {set_label(report, k)}"
     solo.disabled = False
-    js.document.getElementById("noise-voice").disabled = False
-    edge = [("lo", "spectral_lo"), ("peak", "spectral_peak_x"), ("hi", "spectral_hi")]
+    edge = [("lo", "spectral_edge_x"), ("peak", "spectral_peak_x"), ("hi", "spectral_edge_y")]
     detail_plot(w_canvas, spectrum_shape(stft, reals(each["spectrum"]), DETAIL_COLUMNS), [Mark(fraction_hz(stft, real(each[name])), label, label == "peak") for label, name in edge if each[name] is not None], palette)
     js.document.getElementById("detail-w-range").textContent = f"{hz(stft.z0)} – {hz(stft.z1)}"
     length = atomization.x1 - atomization.x0
-    time = [("on", "adsr_x0"), ("pk", "adsr_peak"), ("st", "adsr_sustain"), ("end", "adsr_x1")]
+    time = [("on", "adsr_x0"), ("pk", "adsr_peak_x"), ("st", "adsr_sustain"), ("end", "adsr_x1")]
     detail_plot(h_canvas, activation_shape(reals(each["activation"]), DETAIL_COLUMNS),[Mark((real(each[name]) - atomization.x0)/length, label, label == "pk") for label, name in time if each[name] is not None], palette)
     js.document.getElementById("detail-h-range").textContent = f"{atomization.x0:.0f} – {atomization.x1:.0f} ms"
-    spectral = [("peak", text(each["spectral_peak_x"], hz)), ("center", text(each["spectral_center"], hz)), ("spread", text(each["spectral_spread"], hz)), ("low", text(each["spectral_lo"], hz)), ("high", text(each["spectral_hi"], hz)), ("tilt", text(each["spectral_tilt"], lambda v: f"{v:.1f} dB/oct")), ("flatness", text(each["spectral_flatness"], signif))]
-    temporal = [("onset", text(each["adsr_x0"], ms)), ("peak", text(each["adsr_peak"], ms)), ("sustain", text(each["adsr_sustain"], ms)), ("end", text(each["adsr_x1"], ms)), ("end level", text(each["adsr_y1"], lambda v: f"{v:.1f} dB")), ("center", text(each["adsr_center"], ms))]
-    relations = [("energy share", f"{real(each['adsr_energy'])*100:.1f} %"), ("ΔIS leave-one-out", "+" + signif(real(each["divergence"])))]
+    spectral = [("peak", text(each["spectral_peak_x"], hz)), ("center", text(each["spectral_centroid"], hz)), ("spread", text(each["spectral_spread"], hz)), ("low", text(each["spectral_edge_x"], hz)), ("high", text(each["spectral_edge_y"], hz)), ("tilt", text(each["spectral_tilt"], lambda v: f"{v:.1f} dB/oct")), ("flatness", text(each["spectral_flatness"], signif))]
+    temporal = [("onset", text(each["adsr_x0"], ms)), ("peak", text(each["adsr_peak_x"], ms)), ("peak level", text(each["adsr_peak_y"], lambda v: f"{v:.1f} dB")), ("sustain", text(each["adsr_sustain"], ms)), ("end", text(each["adsr_x1"], ms)), ("end level", text(each["adsr_y1"], lambda v: f"{v:.1f} dB")), ("center", text(each["adsr_center"], ms))]
+    relations = [("ΔIS leave-one-out", "+" + signif(real(each["divergence"])))]
     event = report.event_set.get(k)
     spectrum = report.spectrum_set.get(k)
     if event is not None: relations.append(("event set", " ".join( f"k{m}" for m in sorted(report.event_set) if report.event_set[m] == event and m != k) or "-"))

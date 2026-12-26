@@ -8,7 +8,7 @@ CompileFlags:
 ---
 If:
   PathMatch: [
-    src/io/database\.(h|cpp),
+    src/io/database\.cpp,
     qr/qr/.*\.hpp,
     ]
 Diagnostics:

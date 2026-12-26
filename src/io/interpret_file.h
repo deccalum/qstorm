@@ -43,6 +43,19 @@ template <typename Y>
 std::expected<vec<std::byte>, std::string> flac_encode(const Signal<Y>& spc, int bit_depth = 0);
 
 template <typename Y>
+vec<vec<std::byte>> flac_encode(std::span<const Signal<Y>> list, int bit_depth = 0) {
+  vec<vec<std::byte>> out;
+  out.reserve(list.size());
+  for (const Signal<Y>& spc : list) out.push_back(flac_encode(spc, bit_depth).value());
+  return out;
+}
+
+template <typename Y>
+vec<vec<std::byte>> flac_encode(const vec<Signal<Y>>& list, int bit_depth = 0) {
+  return flac_encode(std::span<const Signal<Y>>(list), bit_depth);
+}
+
+template <typename Y>
 std::expected<void, std::string>
 flac_write(const std::filesystem::path& path, const Signal<Y>& spc, int bit_depth = 0);
 

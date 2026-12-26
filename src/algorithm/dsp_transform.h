@@ -334,11 +334,18 @@ inline Qtz axis_full_frame(const Qtz& qx, std::size_t w) {
 inline void frame_pow_range(std::size_t i0, std::size_t i1, std::span<const double> ch_span,
                             const vec<>& hann, double energy, std::int64_t first, std::int64_t hop,
                             std::size_t k0, std::size_t nz, vec<>& dst) {
+  const std::size_t w    = hann.size();
+  const std::size_t half = w / 2;
+  const double      norm = w * energy;
   for (std::size_t i = i0; i < i1; ++i) {
     const std::int64_t ii     = i;
     const std::int64_t centre = first + ii * hop;
     const vcomplex     dft    = frame_dft(ch_span, hann, centre);
-    for (std::size_t k = 0; k < nz; ++k) dst[i * nz + k] = std::norm(dft[k0 + k]) / energy;
+    for (std::size_t k = 0; k < nz; ++k) {
+      const std::size_t bin  = k0 + k;
+      const double      side = (bin > 0 && bin < half) ? 2.0 : 1.0;
+      dst[i * nz + k]        = side * std::norm(dft[bin]) / norm;
+    }
   }
 }
 

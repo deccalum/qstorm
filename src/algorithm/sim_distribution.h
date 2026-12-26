@@ -30,7 +30,7 @@ struct ChiSquared   {double dof;                   };
 struct ExtremeValue {double location; double scale;};
 struct Cauchy       {double location; double scale;};
 struct Uniform      {double x0;          double x1;};
-struct PiecewiseLin {vec<k::pt<>>         pt;};
+struct PiecewiseLin {vec<pt<>>  pts;                };
 struct StudentT     {double dof; double location; double scale;};
 struct Binary       {double x0; double x1; double p;};
 }
@@ -56,16 +56,16 @@ inline double cdf(const StudentT& dist, double x) {
 }
 
 inline double cdf(const PiecewiseLin& dist, double x) {
-  const auto hi  = std::ranges::upper_bound(dist.pt, x, {}, &k::pt<>::x);
+  const auto hi  = std::ranges::upper_bound(dist.pts, x, {}, &pt<>::x);
   double     cdf = 0.0;
-  if (hi == dist.pt.begin())
-    cdf = dist.pt.front().y;
-  else if (hi == dist.pt.end())
-    cdf = dist.pt.back().y;
+  if (hi == dist.pts.begin())
+    cdf = dist.pts.front().y;
+  else if (hi == dist.pts.end())
+    cdf = dist.pts.back().y;
   else {
-    const k::pt<>& a = *std::prev(hi);
-    const k::pt<>& b = *hi;
-    cdf              = std::lerp(a.y, b.y, (x - a.x) / (b.x - a.x));
+    const pt<>& a = *std::prev(hi);
+    const pt<>& b = *hi;
+    cdf           = std::lerp(a.y, b.y, (x - a.x) / (b.x - a.x));
   }
   return cdf;
 }
@@ -122,16 +122,16 @@ inline double quantile(const Binary&       dist, double u) { return u < 1.0 - di
 // clang-format on
 
 inline double quantile(const PiecewiseLin& dist, double u) {
-  const auto hi = std::ranges::upper_bound(dist.pt, u, {}, &k::pt<>::y);
+  const auto hi = std::ranges::upper_bound(dist.pts, u, {}, &pt<>::y);
   double     x  = 0.0;
-  if (hi == dist.pt.begin())
-    x = dist.pt.front().x;
-  else if (hi == dist.pt.end())
-    x = dist.pt.back().x;
+  if (hi == dist.pts.begin())
+    x = dist.pts.front().x;
+  else if (hi == dist.pts.end())
+    x = dist.pts.back().x;
   else {
-    const k::pt<>& a = *std::prev(hi);
-    const k::pt<>& b = *hi;
-    x                = std::lerp(a.x, b.x, (u - a.y) / (b.y - a.y));
+    const pt<>& a = *std::prev(hi);
+    const pt<>& b = *hi;
+    x             = std::lerp(a.x, b.x, (u - a.y) / (b.y - a.y));
   }
   return x;
 }
@@ -346,7 +346,7 @@ inline opt<PiecewiseLin> estimate(std::type_identity<PiecewiseLin>, std::span<co
     }
 
     const vec<std::size_t> vertex = rdp(x, y, 1.0 / n);
-    vec<k::pt<>>           pt(vertex.size());
+    vec<pt<>>              pt(vertex.size());
     for (std::size_t i = 0; i < vertex.size(); ++i) pt[i] = {v[vertex[i]], y[vertex[i]]};
     piecewiselin = PiecewiseLin{pt};
   }
@@ -474,10 +474,10 @@ inline double log_density(const Binary& dist, double x) {
 }
 
 inline double log_density(const PiecewiseLin& dist, double x) {
-  const auto hi = std::ranges::upper_bound(dist.pt, x, {}, &k::pt<>::x);
-  if (hi == dist.pt.begin() || hi == dist.pt.end()) return -k::INF<>;
-  const k::pt<>& a = *std::prev(hi);
-  const k::pt<>& b = *hi;
+  const auto hi = std::ranges::upper_bound(dist.pts, x, {}, &pt<>::x);
+  if (hi == dist.pts.begin() || hi == dist.pts.end()) return -k::INF<>;
+  const pt<>& a = *std::prev(hi);
+  const pt<>& b = *hi;
   return std::log((b.y - a.y) / (b.x - a.x));
 }
 
@@ -501,7 +501,7 @@ inline std::size_t dimension(const Cauchy&)         { return 2; }
 inline std::size_t dimension(const StudentT&)       { return 3; }
 inline std::size_t dimension(const Uniform&)        { return 2; }
 inline std::size_t dimension(const Binary&)         { return 3; }
-inline std::size_t dimension(const PiecewiseLin& d) { return 2 * d.pt.size(); }
+inline std::size_t dimension(const PiecewiseLin& d) { return 2 * d.pts.size(); }
 // clang-format on
 
 template <std::size_t I = 0>

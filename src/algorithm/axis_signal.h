@@ -109,8 +109,14 @@ class Signal {
     return {qx, bits_, s, nc, layout};
   }
 
-  ms x0() const { return ms{qx_.lo()}; }
-  ms x1() const { return ms{qx_.hi()}; }
+  struct Range { ms x0, x1; };
+  ms          x0() const { return ms{qx_.lo()}; }
+  ms          x1() const { return ms{qx_.hi()}; }
+  Range       x_bound() const { return {x0(), x1()}; }
+  ms          x(std::size_t i) const { return ms{qx_[i]}; }
+  std::size_t index(ms x) const { return qx_.clamp_index(x); }
+  double      step() const { return qx_.step(); }
+
   db y0() const {
     const std::uint8_t depth = bits_;
     return db{floor_db(bits_), db::log, depth};
@@ -119,6 +125,7 @@ class Signal {
     const std::uint8_t depth = bits_;
     return db{0.0, db::log, depth};
   }
+
   std::size_t size() const { return qx_.n; }
   bool        empty() const { return qx_.n == 0; }
   std::size_t n_ch() const { return plane_.size(); }
@@ -134,6 +141,7 @@ class Signal {
 
   std::span<const Y> span(std::size_t c = 0) const { return plane_[c]; }
   std::span<Y>       span(std::size_t c = 0) { return plane_[c]; }
+  vec<Y>             value() const { return vec<Y>(plane_[0].begin(), plane_[0].end()); }
 
   db   operator[](ms x) const { return decode_cell(plane_[0][qx_.clamp_index(x)], bits_, scale_); }
   Cell operator[](ms x) { return Cell{&plane_[0][qx_.clamp_index(x)], bits_, scale_}; }
@@ -306,10 +314,10 @@ class Signal {
   template <typename Owner>
   friend struct GridIter;
 
-  k::pt<ms, db> point(std::size_t i) const {
+  pt<ms, db> point(std::size_t i) const {
     return {ms{qx_[i]}, decode_cell(plane_[0][i], bits_, scale_)};
   }
-  k::pt<ms, Cell> point(std::size_t i) {
+  pt<ms, Cell> point(std::size_t i) {
     return {
       ms{qx_[i]},
       Cell{&plane_[0][i], bits_, scale_}

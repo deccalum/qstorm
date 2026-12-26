@@ -84,16 +84,13 @@ def text_span(text: str, kind: str = "") -> Any:
     if kind: found.className = kind
     return found
 def markers(container: Any, roots: Table, row: list[Value], active: int | None) -> None:
-    container.replaceChildren(text_span("marker", "heading"), text_span("x ms", "heading number"),
-                              text_span("y dB", "heading number"), text_span("+ ms", "heading delta"))
-    x0 = min(roots.ms(row))
-    for field, column in enumerate(roots.ms_name()):
-        value = roots.source_ms(row, roots.name.index(column))
+    container.replaceChildren(text_span("marker", "heading"), text_span("x ms", "heading number"), text_span("y dB", "heading number"), text_span("+ ms", "heading delta"))
+    times = roots.ms_fields(row)
+    x0 = min(value for _, value in times)
+    for field, value in times:
+        column = roots.column[field].name
         number = number_input(column, field, number_text(value), active)
         level = column.removesuffix("_x") + "_y"
         decibel = f"{real(row[roots.name.index(level)]):.1f}" if column.endswith("_x") and level in roots.name else "–"
-        container.append(text_span(column.removesuffix("_x"), "name"), number, text_span(decibel, "number"),
-                         text_span(f"+{value - x0:.0f}", "delta"))
-    if "domain_floor" in roots.name:
-        container.append(text_span("floor", "name"), text_span("–", "number"),
-                         text_span(f"{real(row[roots.name.index('domain_floor')]):.1f}", "number"), text_span("", "delta"))
+        container.append(text_span(column.removesuffix("_x"), "name"), number, text_span(decibel, "number"), text_span(f"+{value - x0:.0f}", "delta"))
+    if "floor" in roots.name: container.append(text_span("floor", "name"), text_span("–", "number"), text_span(f"{real(row[roots.name.index('floor')]):.1f}", "number"), text_span("", "delta"))

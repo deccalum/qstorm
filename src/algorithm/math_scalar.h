@@ -170,6 +170,12 @@ double variance(R&& r, P p, std::size_t d) {
   return tot / (n - d);
 }
 
+template <std::ranges::input_range R>
+double noise_variance(R&& r) {
+  const vec delta = difference(r, std::identity{});
+  return delta.empty() ? k::eps : std::max(0.5 * variance(delta, std::identity{}, 0), k::eps);
+}
+
 template <std::ranges::forward_range X, std::ranges::forward_range Y>
 double covariance(X&& x, Y&& y) {
   const double xbar = average(x);
@@ -207,6 +213,7 @@ double correlation(X&& x, Y&& y) {
   const double sd_y = std::sqrt(variance(y, std::identity{}, 0));
   return cov / (sd_x * sd_y);
 }
+
 template <std::ranges::forward_range X, std::ranges::forward_range Y>
 double cosine(X&& x, Y&& y) {
   double dot   = 0.0;

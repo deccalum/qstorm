@@ -18,7 +18,7 @@ from mixer_fader import FULL, channels
 from playback import Playback, Seek
 from plot import Mark, bars, fit, ink, marks
 from reconstruct import Reconstruct
-from relay import (cli, mixer, read, read_roots, reconstruct as run_reconstruct_cli, render_component_batch, stft, waveform)
+from relay import (cli, mixer, read, read_roots, reconstruct as run_reconstruct_cli, stft, waveform)
 from view import View, cells, definitions, fields, markers
 from waveform import (Atomization, Overlay, Overview, Scene, Spectrum, Stft, Ticks, Waveform, Wave, bounds, millisecond, palette)
 
@@ -195,7 +195,6 @@ class Studio:
         self.on(element("play-synth"), "click", lambda event: self.spawn(self.playback.synth()))
         self.on(element("show-synth-stft"), "click", lambda event: self.spawn(self.show_synth_stft()))
         self.on(element("solo"), "click", lambda event: self.spawn(self.playback.solo()))
-        self.on(element("noise-voice"), "click", lambda event: self.spawn(self.playback.noise_voice()))
         self.on(element("master"), "input", self.master_change)
         self.on(element("pan"), "input", self.balance_change)
         self.on(element("mono"), "click", self.mono_toggle)
@@ -659,8 +658,8 @@ class Studio:
         k = self.component_idx()
         if k is None or self.report is None: return
         each = self.report.part[k]
-        if each["adsr_x0"] is None or each["spectral_lo"] is None: return
-        scene.overlay = Overlay(real(each["adsr_x0"]), real(each["adsr_x1"]), real(each["spectral_lo"]), real(each["spectral_hi"]), f"k{k}", None)
+        if each["adsr_x0"] is None or each["spectral_edge_x"] is None: return
+        scene.overlay = Overlay(real(each["adsr_x0"]), real(each["adsr_x1"]), real(each["spectral_edge_x"]), real(each["spectral_edge_y"]), f"k{k}", None)
         assert scene.atomization is not None
         self.spawn(self.load_overlay_layer(scene.overlay, scene.atomization.id, k))
     async def load_overlay_layer(self, overlay: Overlay, atom_id: int, k: int) -> None:
@@ -834,8 +833,8 @@ class Studio:
         context, ratio = fit(canvas)
         shown = self.shape
         if shown is None: return
-        floor = real(row[roots.name.index("domain_floor")])
-        top = real(row[roots.name.index("domain_peak_y")])
+        floor = real(row[roots.name.index("floor")])
+        top = real(row[roots.name.index("peak_y")])
         y0 = floor - SHAPE_FLOOR_DB
         y1 = top + SHAPE_HEADROOM_DB
         with np.errstate(divide="ignore"): level = 20*np.log10(shown.peak())
@@ -855,11 +854,11 @@ class Studio:
         context.fillText("floor", canvas.width - 32*ratio, y - 2*ratio)
         x0, x1 = bounds(roots.ms(row))
         found = []
-        for column in roots.ms_name():
-            ms = roots.source_ms(row, roots.name.index(column))
+        for field, ms in roots.ms_fields(row):
+            column = roots.column[field].name
             name = column.removesuffix("_x")
-            label = f"peak {top:.1f}" if name == "domain_peak" else name
-            found.append(Mark((ms-x0)/(x1-x0), label, name == "domain_peak"))
+            label = f"peak {top:.1f}" if name == "peak" else name
+            found.append(Mark((ms-x0)/(x1-x0), label, name == "peak"))
         marks(context, found, (0, 0, canvas.width, canvas.height), self.ink, ratio)
     def atomization(self) -> None:
         scene = self.scene
@@ -904,7 +903,6 @@ class Studio:
         element("detail-sub").textContent = ""
         element("detail-sections").replaceChildren()
         element("solo").disabled = True
-        element("noise-voice").disabled = True
         element("detail-w-range").textContent = ""
         element("detail-h-range").textContent = ""
         fit(element("detail-w"))
@@ -1187,12 +1185,6 @@ class Studio:
                 self.status("")
             raw = await cli("render_residual", atomization.id)
             if scene.atomization is atomization: scene.residual = Stft.parse(raw)
-        if self.spectrum.layer == "synth" and scene.synth is None:
-            if self.reconstruct_data is not None and self.reconstruct_data.ready:
-                self.status(f"synth ({self.synth_shape})")
-                raw = await render_component_batch(atomization.id, self.synth_shape)
-                self.status("")
-                if raw and scene.atomization is atomization: scene.synth = Stft.parse(raw)
         self.redraw()
     def wheel(self, event: Any) -> None:
         if self.scene is None: return
@@ -1220,7 +1212,7 @@ class Studio:
             assert roots is not None
             self.choose(marker.window)
             scene.field = marker.field
-            self.gesture = Drag(marker.window, roots.ms_name()[marker.field], False)
+            self.gesture = Drag(marker.window, roots.column[marker.field].name, False)
             self.changed()
             return
         self.gesture = Select(self.wave.ms_at(event.clientX), event.clientX, False)

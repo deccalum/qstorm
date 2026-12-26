@@ -234,7 +234,36 @@ class Column:
 class Setting:
     code: list[float]
     token: str
+
+HIDE = Setting([0], "")
 PLAIN = Setting([1], "")
+DETAIL = Setting([2], "")
+OFFSET = Setting([0], "o")
+OFFSET_PLAIN = Setting([1], "o")
+OFFSET_DETAIL = Setting([2], "o")
+STAMP = Setting([1.0, 1.0, 1.0, 1.0, 2.0], "ddmmH")
+
+TABLE_DEFAULT: dict[str, Setting] = {"source": DETAIL}
+TABLE_EXACT: dict[str, dict[str, Setting]] = {
+    "source": { "id": PLAIN },
+    "dna": { "id": HIDE, "name": HIDE },
+    "window": { "extraction": DETAIL, "index": DETAIL, "revision": DETAIL, "floor": DETAIL, "peak_x": DETAIL, "audio": DETAIL, "rejected": HIDE, "root_thunder_walk": HIDE, "root_thunder_floor": HIDE, "root_thunder_peak_x": HIDE, "root_thunder_peak_y": HIDE, "adsr_y0": HIDE, "adsr_peak_y": HIDE, "adsr_x1": OFFSET_PLAIN, "adsr_y1": HIDE, "adsr_center": OFFSET_DETAIL },
+    "atom": {"adsr_y0": HIDE,"adsr_peak_y": PLAIN,"adsr_y1": PLAIN },
+}
+
+TABLE_PREFIX: dict[str, tuple[tuple[str, Setting], ...]] = {
+    "extraction": (("factor_", DETAIL),),
+    "window": (("root_", DETAIL), ("adsr_", OFFSET)),
+    "atom": (("adsr_", OFFSET_PLAIN),),
+}
+
+def table_setting(table: str, column: Column) -> Setting:
+    if column.type == "timestamptz": return STAMP
+    exact = TABLE_EXACT.get(table)
+    if exact and column.name in exact: return exact[column.name]
+    for prefix, fmt in TABLE_PREFIX.get(table, ()):
+        if column.name.startswith(prefix): return fmt
+    return TABLE_DEFAULT.get(table, PLAIN)
 
 @dataclass
 class Appearance:
@@ -329,6 +358,9 @@ class Reader:
         if sql_type.endswith("[]"):
             count = self.u32()
             each = []
+            if sql_type == "text[]":
+                for _ in range(count): each.append(self.text())
+                return each
             integer = sql_type[:-2] in INTEGER
             for _ in range(count): each.append(self.i64() if integer else self.f64())
             return each
@@ -350,7 +382,7 @@ class Table:
         self.name = []
         for each in column: self.name.append(each.name)
     @staticmethod
-    def parse(buffer: bytes, shown: dict[str, Setting]) -> Table:
+    def parse(buffer: bytes, table: str = "") -> Table:
         reader = Reader(buffer)
         column_count = reader.u32()
         column = []
@@ -361,8 +393,7 @@ class Table:
             values = []
             for each in column: values.append(reader.value(each.type))
             row.append(values)
-        setting = []
-        for each in column: setting.append(shown.get(each.name, PLAIN))
+        setting = [table_setting(table, each) for each in column]
         return Table(column, row, setting)
     def key_cells(self, row: list[Value]) -> list[int]:
         keys = []
@@ -379,15 +410,14 @@ class Table:
         if not self.relative(field): return ms
         return ms - real(row[self.name.index("offset")])
     def ms(self, row: list[Value]) -> list[float]:
+        return [value for _, value in self.ms_fields(row)]
+    def ms_fields(self, row: list[Value]) -> list[tuple[int, float]]:
         times = []
-        for i in range(len(row)):
-            if self.column[i].unit == "ms" and self.shown(i, True): times.append(self.source_ms(row, i))
+        for i, value in enumerate(row):
+            if self.column[i].unit != "ms" or not self.shown(i, True) or value is None: continue
+            if self.relative(i) and row[self.name.index("offset")] is None: continue
+            times.append((i, self.source_ms(row, i)))
         return times
-    def ms_name(self) -> list[str]:
-        names = []
-        for i, each in enumerate(self.column):
-            if each.unit == "ms" and self.shown(i, True): names.append(each.name)
-        return names
     def real_name(self) -> list[str]:
         names = []
         for i, each in enumerate(self.column):

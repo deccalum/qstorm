@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 import js # pyright: ignore[reportMissingImports]
 
 from library import integer, real
-from relay import level, pause, play, play_batch_pos, stop, voice
+from relay import level, pause, play, play_batch_pos, stop
 from waveform import bounds, height, millisecond
 
 if TYPE_CHECKING: from main import Studio
@@ -32,15 +32,11 @@ class Playback:
         offset = self.play_origin()
         if self.instrument == "synth":
             assert scene.atomization is not None
-            studio.status(f"synthesizing ({studio.synth_shape})")
-            await play_batch_pos(scene.atomization.id, studio.synth_shape, pos)
+            studio.status("synthesizing")
+            await play_batch_pos(scene.atomization.id, pos)
             studio.status("")
             return
         k = studio.component_idx()
-        if k is not None and self.instrument == "voice":
-            assert scene.atomization is not None
-            await voice(scene.atomization.id, k, 0, pos)
-            return
         if k is not None:
             assert studio.report is not None
             await play(integer(studio.report.part[k]["audio"]), offset, pos)
@@ -55,11 +51,6 @@ class Playback:
         scene = self.studio.scene
         if scene is None or scene.component is None: return
         self.clear_playhead()
-        await self.play_toggle()
-    async def noise_voice(self) -> None:
-        if self.studio.scene is None or self.studio.component_idx() is None: return
-        self.clear_playhead()
-        self.instrument = "voice"
         await self.play_toggle()
     async def synth(self) -> None:
         studio = self.studio

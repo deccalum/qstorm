@@ -309,6 +309,36 @@ struct Spec {
 template <std::floating_point T = double>
 using Variant = std::variant<Noise<white::Spec<T>, T>, Noise<clocked::Spec<T>, T>,
                              Noise<velvet::Spec<T>, T>, Noise<dust::Spec<T>, T>>;
+
+struct White {};
+
+template <std::floating_point T = double>
+struct Clocked {
+  T fc{};
+  T smooth{};
+};
+
+template <std::floating_point T = double>
+struct Velvet {
+  T rate{};
+  T jitter{T{1}};
+};
+
+template <std::floating_point T = double>
+struct Dust {
+  T rate{};
+};
+
+template <std::floating_point T = double>
+using Mode = std::variant<White, Clocked<T>, Velvet<T>, Dust<T>>;
+
+template <std::floating_point T = double>
+struct Config {
+  Dist          amp       = algorithm::dist::Normal{0.0, 1.0};
+  std::size_t   rng_index = default_rng_idx;
+  std::uint64_t seed      = 1;
+  Mode<T>       mode{};
+};
 }
 
 // ********************************************************
@@ -348,12 +378,12 @@ struct Noise<void, T> {
 
  private:
   // clang-format off
-  struct Load       { T              rho; void operator()(auto& n) const { n.load(rho); } };
-  struct Tune       { T              rho; void operator()(auto& n) const { n.tune(rho); } };
-  struct Reseed     { std::uint64_t seed; void operator()(auto& n) const { n.reseed(seed); } };
-  struct Reset      {                     void operator()(auto& n) const { n.reset(); } };
-  struct Step       {                        T operator()(auto& n) const { return n.step(); } };
-  struct StepBuffer { std::span<T>   buf; void operator()(auto& n) const { n.step_buffer(buf); } };
+  struct Load       { T              rho; void operator()(      auto& n) const { n.load(rho); } };
+  struct Tune       { T              rho; void operator()(      auto& n) const { n.tune(rho); } };
+  struct Reseed     { std::uint64_t seed; void operator()(      auto& n) const { n.reseed(seed); } };
+  struct Reset      {                     void operator()(      auto& n) const { n.reset(); } };
+  struct StepBuffer { std::span<T>   buf; void operator()(      auto& n) const { n.step_buffer(buf); } };
+  struct Step       {                        T operator()(      auto& n) const { return n.step(); } };
   struct Psd        { T f; T rho;            T operator()(const auto& n) const { return n.psd(f, rho); } };
   // clang-format on
  public:
@@ -372,5 +402,41 @@ struct Noise<void, T> {
   void step_buffer(std::span<T> buffer) { std::visit(StepBuffer{buffer}, variant); }
   T    psd(T f, T rho) const { return std::visit(Psd{f, rho}, variant); }
 };
+
+namespace noise {
+template <std::floating_point T = double>
+Config<T> config_of(const Noise<void, T>& ns) {
+  if (const Noise<white::Spec<T>, T>* w = std::get_if<Noise<white::Spec<T>, T>>(&ns.variant))
+    return {w->spec.amp, w->spec.rng_index, w->spec.seed, White{}};
+  if (const Noise<clocked::Spec<T>, T>* c = std::get_if<Noise<clocked::Spec<T>, T>>(&ns.variant))
+    return {c->spec.amp, c->spec.rng_index, c->spec.seed, Clocked<T>{c->spec.fc, c->spec.smooth}};
+  if (const Noise<velvet::Spec<T>, T>* v = std::get_if<Noise<velvet::Spec<T>, T>>(&ns.variant))
+    return {v->spec.amp, v->spec.rng_index, v->spec.seed, Velvet<T>{v->spec.rate, v->spec.jitter}};
+  const Noise<dust::Spec<T>, T>& d = std::get<Noise<dust::Spec<T>, T>>(ns.variant);
+  return {d.spec.amp, d.spec.rng_index, d.spec.seed, Dust<T>{d.spec.rate}};
+}
+
+template <std::floating_point T = double>
+Noise<void, T> from_config(const Config<T>& cfg) {
+  if (const Clocked<T>* c = std::get_if<Clocked<T>>(&cfg.mode)) {
+    Noise<clocked::Spec<T>, T> out{};
+    out.spec = {c->fc, c->smooth, cfg.amp, cfg.rng_index, cfg.seed};
+    return out;
+  }
+  if (const Velvet<T>* v = std::get_if<Velvet<T>>(&cfg.mode)) {
+    Noise<velvet::Spec<T>, T> out{};
+    out.spec = {v->rate, v->jitter, cfg.amp, cfg.rng_index, cfg.seed};
+    return out;
+  }
+  if (const Dust<T>* d = std::get_if<Dust<T>>(&cfg.mode)) {
+    Noise<dust::Spec<T>, T> out{};
+    out.spec = {d->rate, cfg.amp, cfg.rng_index, cfg.seed};
+    return out;
+  }
+  Noise<white::Spec<T>, T> out{};
+  out.spec = {cfg.amp, cfg.rng_index, cfg.seed};
+  return out;
+}
+}
 
 }

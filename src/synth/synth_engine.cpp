@@ -401,8 +401,8 @@ Signal<> render(Instrument& inst, const Qtz& sample, std::span<const midi::Event
     const double x1 = qx.hi();
 
     while (x_midi < v_midi.size() && double(v_midi[x_midi].x) < x1) {
-      buf.push_back(
-        {frame_offset(double(v_midi[x_midi].x) - x0, sample.rho, qx.n), v_midi[x_midi].msg});
+      double dt = v_midi[x_midi].x - x0;
+      buf.push_back({frame_offset(dt, sample.rho, qx.n), v_midi[x_midi].msg});
       ++x_midi;
     }
 
@@ -413,7 +413,7 @@ Signal<> render(Instrument& inst, const Qtz& sample, std::span<const midi::Event
     buf.clear();
   }
 
-  return Signal<>{std::move(grid), sample, bits, db::wave};
+  return Signal{std::move(grid), sample, bits, db::wave};
 }
 
 }
